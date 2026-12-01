@@ -73,7 +73,7 @@ spec:
       description: "Maven executable. \"auto\" prefers the project's ./mvnw when present and executable, otherwise mvn — the Maven that maven-version installs, or the runner's own when that is empty. Give an explicit path to override."
       default: "auto"
     maven-version:
-      description: "Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project's ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only."
+      description: "Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project's ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes."
       default: "3.9.16"
     maven-home:
       description: "Maven home for the forked per-commit build (-Dcodiqo.mavenHome). Maven only."
@@ -286,7 +286,7 @@ spec:
       description: "Version of the OpenCode CLI (npm package @opencode/cli) installed for the review. Needs npm on the runner. Only installed with review: true."
       default: "2.4.1"
     stop-on-first-failure:
-      description: "Stop at the first commit that genuinely fails to analyse — a timeout, an out-of-memory kill, or a build failure of the analysis run itself. A commit codiqo excludes (unresolvable historical dependency, build failure of the analysed commit, no analyzable diff) is a normal outcome and never trips this. Turn it off to attempt every commit and fail the step at the end. A failure that halts the project in Codiqo stops the run either way."
+      description: "Stop at the first commit that genuinely fails to analyse — a timeout, an out-of-memory kill, or a build failure of the analysis run itself. A commit codiqo excludes (unresolvable historical dependency, build failure of the analysed commit, no analyzable diff) is a normal outcome and never trips this. Turn it off to attempt every commit and fail the step at the end. A failure that halts the project in Codiqo stops the run either way. A commit that a repository refuses with HTTP 429 (Too Many Requests) is retried once after a ten-minute pause; if it fails again, the run stops either way, and the commits left unattempted stay pending for the next run."
       default: "true"
     require-full-history:
       description: "Fail early on a shallow or partially-cloned repository. Codiqo skips commits whose parent is missing locally, so without this a run can report success having analysed nothing."

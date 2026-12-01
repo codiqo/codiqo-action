@@ -191,6 +191,83 @@ codiqo::emit_log_warnings() {
 }
 
 #
+# Did a repository refuse the build with HTTP 429 (Too Many Requests)? Maven Central throttles
+# busy addresses, and a hosted runner shares its address with everyone else's jobs, so a long
+# backfill can be cut off partway. The patterns are the transport errors of each tool that fetches
+# artifacts: Gradle's dependency resolver, Maven's resolver ("status code:") and its older wagon
+# ("Return code is:"), the JDK's URLConnection under the Gradle and Maven wrappers, and curl. They
+# are anchored on the transfer error rather than a bare "429" or "Too Many Requests", which a test
+# suite exercising its own HTTP client may well log.
+#
+CODIQO_RATE_LIMIT_PATTERN='Received status code 429 from server|status code: 429|Return code is: 429|HTTP response code: 429|returned error: 429'
+
+codiqo::rate_limited() {
+    local log="$1"
+    if [ ! -f "$log" ]; then
+        return 1
+    fi
+    grep -q -a -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" 2> /dev/null
+}
+
+#
+# Download a URL to a file, waiting out a rate limit or a server error instead of failing on the
+# first one. curl's own --retry gave up after about fifteen seconds of fixed pauses, far shorter
+# than Maven Central's throttling lasts, and its message could not tell a rate limit from a version
+# that does not exist.
+#
+# Only a response worth repeating is retried: 408, 429, any 5xx, and 000 (no response at all: DNS,
+# a refused connection, a reset). A 404 is final at once. The pauses come from
+# CODIQO_DOWNLOAD_RETRY_DELAYS, seconds separated by spaces, one retry each; a longer Retry-After
+# from the server wins, capped at five minutes. CODIQO_DOWNLOAD_STATUS holds the last HTTP status,
+# so on failure the caller can say what went wrong.
+#
+codiqo::download() {
+    local url="$1" out="$2" status rc attempt=1 delay retry_after headers
+    local delays="${CODIQO_DOWNLOAD_RETRY_DELAYS:-15 30 60 120}"
+    local -a pauses
+    read -r -a pauses <<< "$delays"
+    headers="$out.headers"
+    CODIQO_DOWNLOAD_STATUS=""
+    while :; do
+        rc=0
+        status=$(curl -fsSL --connect-timeout 30 -D "$headers" -o "$out" -w '%{http_code}' "$url") || rc=$?
+        CODIQO_DOWNLOAD_STATUS="${status:-000}"
+        if [ "$rc" -eq 0 ]; then
+            rm -f "$headers"
+            return 0
+        fi
+        case "$CODIQO_DOWNLOAD_STATUS" in
+            000 | 408 | 429 | 5??) ;;
+            *)
+                rm -f "$headers"
+                return 1
+                ;;
+        esac
+        if [ "$attempt" -gt "${#pauses[@]}" ]; then
+            rm -f "$headers"
+            return 1
+        fi
+        delay="${pauses[$((attempt - 1))]}"
+        #
+        # Only the delta-seconds form; an HTTP-date is rare from a repository and not worth parsing
+        # in bash. With -L the file holds every hop's headers, and the last one is the response that
+        # failed.
+        #
+        retry_after=$(tr -d '\r' < "$headers" 2> /dev/null | awk 'tolower($1) == "retry-after:" { v = $2 } END { print v }')
+        case "$retry_after" in
+            '' | *[!0-9]*) ;;
+            *)
+                if [ "$retry_after" -gt 300 ]; then retry_after=300; fi
+                if [ "$retry_after" -gt "$delay" ]; then delay="$retry_after"; fi
+                ;;
+        esac
+        codiqo::log "  HTTP $CODIQO_DOWNLOAD_STATUS from $url; retry $attempt of ${#pauses[@]} in ${delay}s."
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+}
+
+#
 # Did the forked analysis worker get its submission accepted? The engine logs the backend's
 # acceptance ("accepted analysis id: ... status: ...", or the degraded variant when the build
 # failed), which is the only evidence in the step log that the deliverable was produced. The

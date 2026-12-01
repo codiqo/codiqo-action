@@ -24,7 +24,8 @@ esac
 
 #
 # The tool cache persists on a self-hosted runner, so a second run reuses the install. On a
-# hosted runner it is simply an empty directory.
+# hosted runner the action restores this directory from actions/cache beforehand, so Central is
+# asked for a given version again only after GitHub evicts the cache entry (seven days unused).
 #
 install_root="${CODIQO_TOOL_CACHE:-${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}}/codiqo-maven/$version"
 maven_home="$install_root/apache-maven-$version"
@@ -37,12 +38,23 @@ else
     download_dir="$CODIQO_WORK_DIR/maven-download"
     mkdir -p "$download_dir" "$install_root"
 
+    #
+    # Each failure names its own cause. A 404 is the one a wrong maven-version produces; a 429 is
+    # Central throttling this runner's address, which no input can fix and a later re-run usually does.
+    #
+    download_failed() {
+        local what="$1"
+        case "$CODIQO_DOWNLOAD_STATUS" in
+            404) codiqo::die "Maven Central has no $what (HTTP 404). Check maven-version: it must be a released Maven version." ;;
+            429) codiqo::die "Maven Central kept refusing $what with HTTP 429 (Too Many Requests): it is rate-limiting this runner's address. Re-run the job later, or set maven-version to an empty string to build with the runner's own Maven." ;;
+            000) codiqo::die "could not reach Maven Central for $what: no HTTP response (DNS, proxy or network)." ;;
+            *) codiqo::die "could not download $what from Maven Central (HTTP $CODIQO_DOWNLOAD_STATUS)." ;;
+        esac
+    }
+
     codiqo::log "downloading Maven $version from Maven Central."
-    if ! curl -fsSL --retry 3 --retry-delay 5 -o "$download_dir/$archive" "$base/$archive"; then
-        codiqo::die "could not download $base/$archive. Check maven-version: it must be a released version present on Maven Central."
-    fi
-    curl -fsSL --retry 3 --retry-delay 5 -o "$download_dir/$archive.sha512" "$base/$archive.sha512" \
-        || codiqo::die "could not download the checksum for $archive."
+    codiqo::download "$base/$archive" "$download_dir/$archive" || download_failed "$base/$archive"
+    codiqo::download "$base/$archive.sha512" "$download_dir/$archive.sha512" || download_failed "the checksum for $archive"
 
     #
     # Central's .sha512 holds the bare digest, with no file name, so it is compared directly

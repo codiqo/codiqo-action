@@ -73,7 +73,7 @@ inputs:
     required: false
     default: 'auto'
   maven-version:
-    description: 'Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project''s ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only.'
+    description: 'Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project''s ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes.'
     required: false
     default: '3.9.16'
   maven-home:
@@ -381,7 +381,7 @@ inputs:
     required: false
     default: '2.4.1'
   stop-on-first-failure:
-    description: 'Stop at the first commit that genuinely fails to analyse — a timeout, an out-of-memory kill, or a build failure of the analysis run itself. A commit codiqo excludes (unresolvable historical dependency, build failure of the analysed commit, no analyzable diff) is a normal outcome and never trips this. Turn it off to attempt every commit and fail the step at the end. A failure that halts the project in Codiqo stops the run either way.'
+    description: 'Stop at the first commit that genuinely fails to analyse — a timeout, an out-of-memory kill, or a build failure of the analysis run itself. A commit codiqo excludes (unresolvable historical dependency, build failure of the analysed commit, no analyzable diff) is a normal outcome and never trips this. Turn it off to attempt every commit and fail the step at the end. A failure that halts the project in Codiqo stops the run either way. A commit that a repository refuses with HTTP 429 (Too Many Requests) is retried once after a ten-minute pause; if it fails again, the run stops either way, and the commits left unattempted stay pending for the next run.'
     required: false
     default: 'true'
   require-full-history:
@@ -506,6 +506,18 @@ runs:
         java-version: ${{ inputs.jdtls-java-version }}
         distribution: ${{ inputs.java-distribution }}
         set-default: false
+
+    #
+    # The Maven archive is immutable per version, so it is cached rather than fetched from Maven
+    # Central on every run: Central rate-limits busy addresses, and a hosted runner shares its
+    # address with other jobs. setup-maven.sh installs into this same directory and reuses it.
+    #
+    - name: Cache Maven ${{ inputs.maven-version }}
+      if: inputs.build-tool != 'gradle' && inputs.maven-version != ''
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.tool_cache }}/codiqo-maven/${{ inputs.maven-version }}
+        key: codiqo-maven-${{ runner.os }}-${{ inputs.maven-version }}
 
     #
     # After resolve-config, which has already chosen between ./mvnw and mvn, and before the first

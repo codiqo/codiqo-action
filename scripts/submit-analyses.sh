@@ -198,6 +198,14 @@ analysed=0
 failed=0
 loop_start=$(date +%s)
 index=0
+attempt=1
+
+#
+# How long to pause before retrying a commit a repository refused with HTTP 429. Maven Central's
+# throttling outlasted ten minutes in the run that motivated this, so a short pause would only spend
+# the one retry. The variable exists for the CI test, which cannot wait that long.
+#
+rate_limit_pause="${CODIQO_RATE_LIMIT_PAUSE_SECONDS:-600}"
 
 #
 # The cause and trace of an ABORT line the plugin wrote to the commit's progress file
@@ -258,8 +266,23 @@ codiqo::abort_run() {
 }
 
 #
+# Waits out a rate limit, one line a minute so the pause reads as deliberate rather than as a hang.
+#
+codiqo::pause_for_rate_limit() {
+    local remaining="$1" slice
+    while [ "$remaining" -gt 0 ]; do
+        slice=60
+        if [ "$slice" -gt "$remaining" ]; then slice="$remaining"; fi
+        codiqo::log "[status] pausing for the rate limit: ${remaining}s left."
+        sleep "$slice"
+        remaining=$((remaining - slice))
+    done
+}
+
+#
 # One commit's outcome, shared by both build-tool branches so the counters, the messages and the
-# stop rules cannot drift between them. Returns non-zero when the caller must stop.
+# stop rules cannot drift between them. Returns 0 to go on to the next commit, 2 to retry this one
+# after a rate-limit pause, and anything else when the caller must stop.
 #
 codiqo::report_commit_result() {
     local commit="$1" index="$2" total="$3" rc="$4" log="$5" loop_start="$6" progress="$7"
@@ -301,6 +324,20 @@ codiqo::report_commit_result() {
         return 0
     fi
 
+    #
+    # A repository refused the build with HTTP 429. Going straight on fails the rest of the backlog
+    # within minutes: the throttling outlives many commits, and the builds that follow can fail with
+    # "not found" rather than a 429 (after one rate limit, a Spring Kafka backfill failed its next 52
+    # commits that way, six seconds each). The first refusal pauses and retries the same commit
+    # once. A failure on the retry is handled below and stops the run.
+    #
+    if [ -z "$abort" ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] && [ "$attempt" -eq 1 ] &&
+        codiqo::rate_limited "$log"; then
+        codiqo::warn "commit $commit: a repository refused the build with HTTP 429 (Too Many Requests). Retrying this commit once after a ${rate_limit_pause}s pause."
+        grep -a -m 5 -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" || true
+        return 2
+    fi
+
     failed=$((failed + 1))
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
         #
@@ -332,6 +369,20 @@ codiqo::report_commit_result() {
         return 1
     fi
 
+    #
+    # The retry after a rate-limit pause failed too, with another 429 or with an error the throttling
+    # may have caused. Every later commit fetches from the same repository, so the run stops whatever
+    # stop-on-first-failure says, rather than turn the rest of the backlog into failures. The
+    # commits left unattempted were never submitted, so they stay pending for the next run.
+    #
+    if [ "$attempt" -gt 1 ]; then
+        codiqo::error "stopping the run: commit $commit failed again after a ${rate_limit_pause}s pause for HTTP 429, so the repository is likely still rate-limiting this runner."
+        codiqo::output "analysed-count" "$analysed"
+        codiqo::output "failed-count" "$failed"
+        codiqo::log "$((total - index)) commit(s) left unattempted; they stay pending for the next run."
+        return 1
+    fi
+
     if [ "${CODIQO_IN_STOP_ON_FIRST_FAILURE:-true}" = "true" ]; then
         codiqo::output "analysed-count" "$analysed"
         codiqo::output "failed-count" "$failed"
@@ -354,112 +405,130 @@ for commit in "${commits[@]}"; do
         codiqo::log "submitting analysis $index/$total for $commit"
     fi
 
-    if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
-        if ! git checkout --force --quiet "$commit" 2> /dev/null; then
-            failed=$((failed + 1))
-            codiqo::error "commit $commit could not be checked out; is the clone deep enough?"
-            if [ "${CODIQO_IN_STOP_ON_FIRST_FAILURE:-true}" = "true" ]; then
-                codiqo::output "analysed-count" "$analysed"
-                codiqo::output "failed-count" "$failed"
-                codiqo::log "stopping after the first failure. $((total - index)) commit(s) left unattempted."
-                exit 1
+    #
+    # One pass per attempt at this commit. The only second attempt is the retry after a rate-limit
+    # pause, which codiqo::report_commit_result asks for by returning 2.
+    #
+    attempt=1
+    while :; do
+        if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
+            if ! git checkout --force --quiet "$commit" 2> /dev/null; then
+                failed=$((failed + 1))
+                codiqo::error "commit $commit could not be checked out; is the clone deep enough?"
+                if [ "${CODIQO_IN_STOP_ON_FIRST_FAILURE:-true}" = "true" ]; then
+                    codiqo::output "analysed-count" "$analysed"
+                    codiqo::output "failed-count" "$failed"
+                    codiqo::log "stopping after the first failure. $((total - index)) commit(s) left unattempted."
+                    exit 1
+                fi
+                continue 2
             fi
-            continue
-        fi
-        #
-        # A checkout of an already-built commit restores same-content classes with fresh mtimes
-        # behind older sources, which trips the engine's staleness guard. Dropping the compiled
-        # output costs a recompile and removes a whole class of false failures.
-        #
-        find . -type d -path '*/build/classes' -prune -exec rm -rf {} + 2> /dev/null || true
-        find . -type d -path '*/build/jacoco' -prune -exec rm -rf {} + 2> /dev/null || true
-
-        cmd=("$CODIQO_BUILD_CMD" --console=plain --init-script "$CODIQO_GRADLE_INIT")
-        #
-        # --continue is mandatory, not tidiness: codiqo caps every Test task with a timeout, and a
-        # task that hits it still fails even though ordinary test failures are ignored. Without it
-        # the build stops before codiqoSubmitAnalysis and the commit produces nothing.
-        #
-        cmd+=(--continue)
-        cmd+=(${extra_args[@]+"${extra_args[@]}"})
-        cmd+=(${user_props[@]+"${user_props[@]}"})
-        #
-        # Word splitting is wanted here, globbing is not: `--tests *Test` would otherwise be
-        # expanded against the workspace and Gradle would receive file names, or the literal.
-        #
-        set -f
-        for task in ${CODIQO_GRADLE_TASKS}; do cmd+=("$task"); done
-        set +f
-        cmd+=("codiqoSubmitAnalysis")
-        for setting in "${settings[@]}"; do cmd+=("-P${setting}"); done
-        cmd+=("-Pcodiqo.commitId=${commit}")
-        if [ -n "${CODIQO_IN_ANALYSIS_MAX_HEAP:-}" ]; then cmd+=("-Pcodiqo.analysisMaxHeap=${CODIQO_IN_ANALYSIS_MAX_HEAP}"); fi
-
-        #
-        # The plugin's build service appends project progress here, in the same format the Maven
-        # fork's event spy writes, for the heartbeat to report.
-        #
-        progress="$CODIQO_LOGS_DIR/progress-${commit}.tsv"
-        rm -f "$progress"
-        cmd+=("-Pcodiqo.buildProgressFile=${progress}")
-
-        rc=0
-        log="$CODIQO_LOGS_DIR/submit-${commit}.log"
-        CODIQO_STEP_TIMEOUT_SECONDS="$CODIQO_PER_COMMIT_TIMEOUT_SECONDS" CODIQO_PROGRESS_FILE="$progress" \
-            codiqo::run_step "submit-${commit}" "${cmd[@]}" || rc=$?
-        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
             #
-            # The deadline kills the gradlew client. A daemon reused from an earlier invocation is a
-            # separate process that outlives it, and the analysis it forked is that daemon's child,
-            # not the client's — so both can still be running, holding this commit's checkout, when
-            # the loop force-checks-out the next one. Reap the daemon before that happens.
+            # A checkout of an already-built commit restores same-content classes with fresh mtimes
+            # behind older sources, which trips the engine's staleness guard. Dropping the compiled
+            # output costs a recompile and removes a whole class of false failures.
             #
-            codiqo::log "stopping the Gradle daemon after a killed build."
-            "$CODIQO_BUILD_CMD" --stop > /dev/null 2>&1 || true
+            find . -type d -path '*/build/classes' -prune -exec rm -rf {} + 2> /dev/null || true
+            find . -type d -path '*/build/jacoco' -prune -exec rm -rf {} + 2> /dev/null || true
+
+            cmd=("$CODIQO_BUILD_CMD" --console=plain --init-script "$CODIQO_GRADLE_INIT")
+            #
+            # --continue is mandatory, not tidiness: codiqo caps every Test task with a timeout, and a
+            # task that hits it still fails even though ordinary test failures are ignored. Without it
+            # the build stops before codiqoSubmitAnalysis and the commit produces nothing.
+            #
+            cmd+=(--continue)
+            cmd+=(${extra_args[@]+"${extra_args[@]}"})
+            cmd+=(${user_props[@]+"${user_props[@]}"})
+            #
+            # Word splitting is wanted here, globbing is not: `--tests *Test` would otherwise be
+            # expanded against the workspace and Gradle would receive file names, or the literal.
+            #
+            set -f
+            for task in ${CODIQO_GRADLE_TASKS}; do cmd+=("$task"); done
+            set +f
+            cmd+=("codiqoSubmitAnalysis")
+            for setting in "${settings[@]}"; do cmd+=("-P${setting}"); done
+            cmd+=("-Pcodiqo.commitId=${commit}")
+            if [ -n "${CODIQO_IN_ANALYSIS_MAX_HEAP:-}" ]; then cmd+=("-Pcodiqo.analysisMaxHeap=${CODIQO_IN_ANALYSIS_MAX_HEAP}"); fi
+
+            #
+            # The plugin's build service appends project progress here, in the same format the Maven
+            # fork's event spy writes, for the heartbeat to report.
+            #
+            progress="$CODIQO_LOGS_DIR/progress-${commit}.tsv"
+            rm -f "$progress"
+            cmd+=("-Pcodiqo.buildProgressFile=${progress}")
+
+            rc=0
+            log="$CODIQO_LOGS_DIR/submit-${commit}.log"
+            CODIQO_STEP_TIMEOUT_SECONDS="$CODIQO_PER_COMMIT_TIMEOUT_SECONDS" CODIQO_PROGRESS_FILE="$progress" \
+                codiqo::run_step "submit-${commit}" "${cmd[@]}" || rc=$?
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                #
+                # The deadline kills the gradlew client. A daemon reused from an earlier invocation is a
+                # separate process that outlives it, and the analysis it forked is that daemon's child,
+                # not the client's — so both can still be running, holding this commit's checkout, when
+                # the loop force-checks-out the next one. Reap the daemon before that happens.
+                #
+                codiqo::log "stopping the Gradle daemon after a killed build."
+                "$CODIQO_BUILD_CMD" --stop > /dev/null 2>&1 || true
+            fi
+            codiqo::emit_log_warnings "$log"
+        else
+            #
+            # -N for the same reason as in index-commits.sh: the goal clones the commit and builds its POMs
+            # itself, so the tip's modules are never needed, and an invalid one would fail every commit
+            # before the goal starts. The tip commit's own breakage is then excluded like any other commit's.
+            #
+            cmd=("$CODIQO_BUILD_CMD" -B -ntp -e -U -N)
+            if [ -n "${CODIQO_IN_MAVEN_PARALLELISM:-}" ]; then cmd+=(-T "${CODIQO_IN_MAVEN_PARALLELISM}"); fi
+            if [ -n "${CODIQO_TM_EXT_CLASSPATH:-}" ]; then cmd+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}"); fi
+            cmd+=(${extra_args[@]+"${extra_args[@]}"})
+            cmd+=(${user_props[@]+"${user_props[@]}"})
+            cmd+=("${plugin}:submit-commit-analysis")
+            for setting in "${settings[@]}"; do cmd+=("-D${setting}"); done
+            cmd+=("-Dcodiqo.commitId=${commit}")
+            #
+            # Only the Maven goal forks its own build of the commit, so only it has a time machine, a build
+            # deadline, a Maven home and options for that fork, and source jars to drop before the language
+            # server imports the project.
+            #
+            cmd+=("-Dcodiqo.timeMachineEnabled=${CODIQO_IN_TIME_MACHINE:-true}")
+            cmd+=("-Dcodiqo.buildTimeoutMinutes=${CODIQO_BUILD_TIMEOUT_MINUTES}")
+            if [ -n "${CODIQO_IN_MAVEN_HOME:-}" ]; then cmd+=("-Dcodiqo.mavenHome=${CODIQO_IN_MAVEN_HOME}"); fi
+            if [ -n "${CODIQO_IN_FORK_MAVEN_OPTS:-}" ]; then cmd+=("-Dcodiqo.forkMavenOpts=${CODIQO_IN_FORK_MAVEN_OPTS}"); fi
+            if [ -n "${CODIQO_IN_JDT_SOURCE_EXCLUSIONS:-}" ]; then cmd+=("-Dcodiqo.jdtSourceExclusions=${CODIQO_IN_JDT_SOURCE_EXCLUSIONS}"); fi
+
+            #
+            # The forked build's event spy appends module progress here for the heartbeat to report.
+            # It sits beside the commit's log so the upload keeps each module's duration as well.
+            #
+            progress="$CODIQO_LOGS_DIR/progress-${commit}.tsv"
+            rm -f "$progress"
+            cmd+=("-Dcodiqo.buildProgressFile=${progress}")
+
+            rc=0
+            log="$CODIQO_LOGS_DIR/submit-${commit}.log"
+            CODIQO_STEP_TIMEOUT_SECONDS="$CODIQO_PER_COMMIT_TIMEOUT_SECONDS" CODIQO_PROGRESS_FILE="$progress" \
+                codiqo::run_step "submit-${commit}" "${cmd[@]}" || rc=$?
+            codiqo::emit_log_warnings "$log"
         fi
-        codiqo::emit_log_warnings "$log"
-        codiqo::report_commit_result "$commit" "$index" "$total" "$rc" "$log" "$loop_start" "$progress" || exit $?
-        continue
-    fi
 
-    #
-    # -N for the same reason as in index-commits.sh: the goal clones the commit and builds its POMs
-    # itself, so the tip's modules are never needed, and an invalid one would fail every commit
-    # before the goal starts. The tip commit's own breakage is then excluded like any other commit's.
-    #
-    cmd=("$CODIQO_BUILD_CMD" -B -ntp -e -U -N)
-    if [ -n "${CODIQO_IN_MAVEN_PARALLELISM:-}" ]; then cmd+=(-T "${CODIQO_IN_MAVEN_PARALLELISM}"); fi
-    if [ -n "${CODIQO_TM_EXT_CLASSPATH:-}" ]; then cmd+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}"); fi
-    cmd+=(${extra_args[@]+"${extra_args[@]}"})
-    cmd+=(${user_props[@]+"${user_props[@]}"})
-    cmd+=("${plugin}:submit-commit-analysis")
-    for setting in "${settings[@]}"; do cmd+=("-D${setting}"); done
-    cmd+=("-Dcodiqo.commitId=${commit}")
-    #
-    # Only the Maven goal forks its own build of the commit, so only it has a time machine, a build
-    # deadline, a Maven home and options for that fork, and source jars to drop before the language
-    # server imports the project.
-    #
-    cmd+=("-Dcodiqo.timeMachineEnabled=${CODIQO_IN_TIME_MACHINE:-true}")
-    cmd+=("-Dcodiqo.buildTimeoutMinutes=${CODIQO_BUILD_TIMEOUT_MINUTES}")
-    if [ -n "${CODIQO_IN_MAVEN_HOME:-}" ]; then cmd+=("-Dcodiqo.mavenHome=${CODIQO_IN_MAVEN_HOME}"); fi
-    if [ -n "${CODIQO_IN_FORK_MAVEN_OPTS:-}" ]; then cmd+=("-Dcodiqo.forkMavenOpts=${CODIQO_IN_FORK_MAVEN_OPTS}"); fi
-    if [ -n "${CODIQO_IN_JDT_SOURCE_EXCLUSIONS:-}" ]; then cmd+=("-Dcodiqo.jdtSourceExclusions=${CODIQO_IN_JDT_SOURCE_EXCLUSIONS}"); fi
-
-    #
-    # The forked build's event spy appends module progress here for the heartbeat to report.
-    # It sits beside the commit's log so the upload keeps each module's duration as well.
-    #
-    progress="$CODIQO_LOGS_DIR/progress-${commit}.tsv"
-    rm -f "$progress"
-    cmd+=("-Dcodiqo.buildProgressFile=${progress}")
-
-    rc=0
-    log="$CODIQO_LOGS_DIR/submit-${commit}.log"
-    CODIQO_STEP_TIMEOUT_SECONDS="$CODIQO_PER_COMMIT_TIMEOUT_SECONDS" CODIQO_PROGRESS_FILE="$progress" \
-        codiqo::run_step "submit-${commit}" "${cmd[@]}" || rc=$?
-    codiqo::emit_log_warnings "$log"
-    codiqo::report_commit_result "$commit" "$index" "$total" "$rc" "$log" "$loop_start" "$progress" || exit $?
+        result=0
+        codiqo::report_commit_result "$commit" "$index" "$total" "$rc" "$log" "$loop_start" "$progress" || result=$?
+        case "$result" in
+            0) break ;;
+            2)
+                attempt=2
+                # the retry writes the same log name, and the uploaded logs should keep both attempts
+                mv -f "$log" "${log%.log}.rate-limited.log" 2> /dev/null || true
+                codiqo::pause_for_rate_limit "$rate_limit_pause"
+                codiqo::log "retrying analysis $index/$total for $commit"
+                ;;
+            *) exit "$result" ;;
+        esac
+    done
 done
 
 codiqo::output "analysed-count" "$analysed"
