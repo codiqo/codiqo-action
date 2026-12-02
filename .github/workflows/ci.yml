@@ -465,3 +465,81 @@ jobs:
           # an ordinary failure is not retried, and with stop-on-first-failure off the run goes on
           same "$(submit false 'aaa:1 fail' 'bbb:1 ok')" 'rc=1 calls=aaa bbb '
           echo "ok: a rate limit pauses and retries once, then stops the run"
+
+      # Each Gradle commit runs its own wrapper, and a Gradle release starts only on the Java releases
+      # that predate it: 8.14.1 on JDK 25 fails with "Unsupported class file major version 69". Such a
+      # commit runs Gradle on the newest installed JDK its release supports, while the build JDK stays
+      # a toolchain installation and the analysis worker's JDK. A commit whose Gradle accepts the build
+      # JDK, or that sets daemon JVM criteria, is left alone. env -i keeps the runner's own
+      # JAVA_HOME_<n>_X64 variables out of the JDK search.
+      - name: an old Gradle wrapper runs on an older installed JDK
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          jdk() {
+            mkdir -p "$work/jdk$1/bin"
+            printf 'JAVA_VERSION="%s.0.1"\n' "$1" > "$work/jdk$1/release"
+            printf '#!/bin/sh\nexit 0\n' > "$work/jdk$1/bin/java"
+            chmod +x "$work/jdk$1/bin/java"
+          }
+          jdk 17; jdk 21; jdk 25
+          repo="$work/repo"
+          mkdir -p "$repo/gradle/wrapper"
+          cd "$repo"
+          git -c init.defaultBranch=main init -q
+          # a wrapper that records the JDK it was started with and its arguments, one line per build
+          cat > gradlew <<'SH'
+          #!/usr/bin/env bash
+          echo "$JAVA_HOME|$*" >> "$FAKE_DIR/calls"
+          echo "BUILD SUCCESSFUL"
+          SH
+          chmod +x gradlew
+          wrapper() { echo "distributionUrl=https\://services.gradle.org/distributions/gradle-$1-bin.zip" > gradle/wrapper/gradle-wrapper.properties; }
+          commit() { git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "$1" && git rev-parse HEAD; }
+          wrapper 8.14.1
+          echo 'org.gradle.java.installations.paths=/opt/project-jdk' > gradle.properties
+          old=$(commit old)
+          wrapper 9.4.1
+          new=$(commit new)
+          wrapper 8.14.1
+          echo 'toolchainVersion=21' > gradle/gradle-daemon-jvm.properties
+          criteria=$(commit criteria)
+          printf '%s\n' "$old" "$new" "$criteria" > "$work/missing"
+          : > "$work/calls"
+          submit() {
+            env -i PATH="$PATH" HOME="$HOME" FAKE_DIR="$work" JAVA_HOME="$work/jdk25" "$@" \
+              CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+              CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew \
+              CODIQO_GRADLE_INIT="$work/init.gradle" CODIQO_GRADLE_TASKS=test CODIQO_IN_VERSION=1.0 CODIQO_IN_HOTSPOTS=false \
+              CODIQO_TEST_TIMEOUT_MINUTES=30 CODIQO_PER_TEST_TIMEOUT_MINUTES=15 CODIQO_BUILD_TIMEOUT_MINUTES=45 \
+              CODIQO_PER_COMMIT_TIMEOUT_SECONDS=600 CODIQO_PER_COMMIT_TIMEOUT_MINUTES=10 CODIQO_HEARTBEAT_INTERVAL=1 \
+              "$GITHUB_WORKSPACE/scripts/submit-analyses.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          }
+          build() { grep -e "-Pcodiqo.commitId=$1" "$work/calls"; }
+          fail() { echo "FAIL: $*"; cat "$work/calls" "$work/out"; exit 1; }
+          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_21_X64="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25"
+          # Gradle 8.14.1 starts on JDK 21 (not 17, below the plugin's floor), and finds JDK 25 and the project's own JDK
+          case "$(build "$old")" in
+            "$work/jdk21|"*"-Porg.gradle.java.installations.paths=$work/jdk25,/opt/project-jdk"*"-Pcodiqo.javaHome=$work/jdk25"*) ;;
+            *) fail "the 8.14.1 commit did not run Gradle on JDK 21 with JDK 25 as its toolchain" ;;
+          esac
+          case "$(build "$new")" in
+            "$work/jdk25|"*installations.paths*) fail "the 9.4.1 commit was given an installation path" ;;
+            "$work/jdk25|"*) ;;
+            *) fail "the 9.4.1 commit did not run Gradle on the build JDK" ;;
+          esac
+          case "$(build "$criteria")" in
+            "$work/jdk25|"*installations.paths*) fail "daemon JVM criteria were overridden" ;;
+            "$work/jdk25|"*) ;;
+            *) fail "daemon JVM criteria were overridden" ;;
+          esac
+          grep -q "Gradle 8.14.1 runs on Java 24 at most, so it runs on JDK 21" "$work/out" || fail "the JDK choice was not explained"
+          test "$(git rev-parse HEAD)" = "$criteria" || fail "the workspace was not restored"
+          # no JDK the release can run on: the build JDK is kept, with a warning that says what to install
+          printf '%s\n' "$old" > "$work/missing"
+          : > "$work/calls"
+          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_25_X64="$work/jdk25"
+          case "$(build "$old")" in "$work/jdk25|"*) ;; *) fail "the build JDK was not kept when no older JDK fits" ;; esac
+          grep -q '::warning::commit .* pins Gradle 8.14.1, which runs on Java 24 at most.*no JDK from 21 to 24 is installed' "$work/out" \
+            || fail "no warning named the missing JDK"
+          echo "ok: each Gradle wrapper starts on a JDK its release supports"

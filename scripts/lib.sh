@@ -268,6 +268,182 @@ codiqo::download() {
 }
 
 #
+# A Gradle or Java version as one comparable integer: 8.14.1 is 8014001, and a pre-release such as
+# 8.14-rc-1 counts as its release, 8014000. Prints nothing, and fails, for anything else.
+#
+codiqo::_version_number() {
+    printf '%s\n' "$1" | awk -F '[.-]' '
+        $1 ~ /^[0-9]+$/ {
+            printf "%d\n", $1 * 1000000 + ($2 ~ /^[0-9]+$/ ? $2 : 0) * 1000 + ($3 ~ /^[0-9]+$/ ? $3 : 0)
+            found = 1
+        }
+        END { exit !found }'
+}
+
+#
+# The Java major of a JDK home, from its release file (JAVA_VERSION="25.0.5"), else from java
+# -version; 1.8.0_x reads as 8. Prints nothing when it cannot tell.
+#
+codiqo::java_major() {
+    local home="$1" version
+    version=$(sed -n 's/^JAVA_VERSION="\([^"]*\)".*/\1/p' "$home/release" 2> /dev/null | head -1)
+    if [ -z "$version" ] && [ -x "$home/bin/java" ]; then
+        version=$("$home/bin/java" -version 2>&1 | awk -F '"' '/version/ { print $2; exit }')
+    fi
+    case "$version" in
+        1.*) version="${version#1.}" ;;
+    esac
+    version="${version%%[!0-9]*}"
+    printf '%s' "$version"
+}
+
+#
+# The Gradle release a checkout's wrapper pins, from the distributionUrl in
+# gradle/wrapper/gradle-wrapper.properties (gradle-8.14.1-bin.zip is 8.14.1). Prints nothing when
+# the checkout has no wrapper or names a distribution in some other form.
+#
+codiqo::gradle_wrapper_version() {
+    local props="${1:-gradle/wrapper/gradle-wrapper.properties}"
+    if [ ! -f "$props" ]; then
+        return 0
+    fi
+    sed -n -E 's/^distributionUrl=.*gradle-([0-9][0-9A-Za-z.-]*)-(bin|all)\.zip[[:space:]]*$/\1/p' "$props" | head -1
+}
+
+#
+# The newest Java a Gradle release can run on, after the "Support for running Gradle" column of
+# Gradle's compatibility matrix (docs.gradle.org/current/userguide/compatibility.html), one entry
+# per Java release as JAVA:FIRST_GRADLE. A release at or past the last entry prints nothing: Gradle
+# adds support for a new Java in a later release, so the table cannot know a newer Gradle's limit,
+# and a newer Gradle is never held back to an older JDK. Extend the table when Gradle supports a
+# new Java. Below the first entry (Gradle before 7.3) it prints 16.
+#
+CODIQO_GRADLE_JAVA_SUPPORT="27:9.8.0 26:9.4.0 25:9.1.0 24:8.14 23:8.10 22:8.8 21:8.5 20:8.3 19:7.6 18:7.5 17:7.3"
+
+codiqo::gradle_max_java() {
+    local version entry java first newest=yes
+    version=$(codiqo::_version_number "$1") || return 0
+    for entry in $CODIQO_GRADLE_JAVA_SUPPORT; do
+        java="${entry%%:*}"
+        first=$(codiqo::_version_number "${entry#*:}")
+        if [ "$version" -ge "$first" ]; then
+            if [ "$newest" = "no" ]; then
+                printf '%s' "$java"
+            fi
+            return 0
+        fi
+        newest=no
+    done
+    printf '16'
+}
+
+#
+# The newest JDK installed beside the build's own whose Java major lies in [lowest, highest], from
+# the JAVA_HOME_<major>_<arch> variables that GitHub's runner images and actions/setup-java set
+# for every JDK they install. Each candidate is checked against its own release file rather than
+# trusted by name. Prints nothing when none fits.
+#
+codiqo::installed_jdk() {
+    local lowest="$1" highest="$2" best="" best_major=0 line major home
+    while IFS= read -r line; do
+        home="${line#*=}"
+        major=$(codiqo::java_major "$home")
+        case "$major" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        if [ ! -x "$home/bin/java" ] || [ "$major" -lt "$lowest" ] || [ "$major" -gt "$highest" ]; then
+            continue
+        fi
+        if [ "$major" -gt "$best_major" ]; then
+            best="$home"
+            best_major="$major"
+        fi
+    done < <(env | grep -E '^JAVA_HOME_[0-9]+_[A-Za-z0-9]+=' || true)
+    printf '%s' "$best"
+}
+
+#
+# The JDK that runs the checked-out commit's own Gradle wrapper. Each commit builds with the Gradle
+# release it pins, and a Gradle release runs only on the Java releases that predate it: Gradle
+# 8.14.1 fails on JDK 25 before configuring anything ("Unsupported class file major version 69"),
+# which is how a year-long Spring Kafka backfill failed every commit from before its 8.14.4 upgrade.
+# The code still compiles and tests on the JDK its toolchain asks for; only Gradle itself needs an
+# older one.
+#
+# So when the build JDK (JAVA_HOME) is too new for the commit's Gradle, the wrapper runs on the
+# newest installed JDK that release supports, and not older than the Java the codiqo Gradle plugin
+# needs. Moving JAVA_HOME takes the build JDK out of Gradle's toolchain auto-detection, which counts
+# JAVA_HOME as a source, so it is named to Gradle as an installation again, beside any the project
+# names itself. It is a -P property because Gradle's toolchain detection reads that form and
+# ignores -Dorg.gradle.java.installations.paths. The analysis worker would run on the daemon's JDK,
+# so it is kept on the build JDK, unless java-home already chose one. A project that declares
+# daemon JVM criteria (gradle/gradle-daemon-jvm.properties) chooses Gradle's JDK itself and is left
+# alone, as is a build run by anything other than the project's own ./gradlew.
+#
+# Sets CODIQO_GRADLE_LAUNCH, the command prefix that starts Gradle; CODIQO_GRADLE_JAVA_ARGS, the
+# arguments that go with it; and CODIQO_GRADLE_NOTE, the line explaining the choice, prefixed
+# "warn:" when no JDK fits. Callers declare the two arrays first (name=()), as for read_lines_into.
+#
+CODIQO_GRADLE_PLUGIN_MIN_JAVA=21
+
+# the arrays are read by the scripts that source this library, which shellcheck does not follow back
+# shellcheck disable=SC2034
+codiqo::choose_gradle_java() {
+    local label="$1" wrapper highest build_home="${JAVA_HOME:-}" build_major gradle_home project_paths paths
+    CODIQO_GRADLE_LAUNCH=("$CODIQO_BUILD_CMD")
+    CODIQO_GRADLE_JAVA_ARGS=()
+    CODIQO_GRADLE_NOTE=""
+    if [ "$CODIQO_BUILD_CMD" != "./gradlew" ] || [ -z "$build_home" ] || [ -f gradle/gradle-daemon-jvm.properties ]; then
+        return 0
+    fi
+    wrapper=$(codiqo::gradle_wrapper_version)
+    build_major=$(codiqo::java_major "$build_home")
+    if [ -z "$wrapper" ] || [ -z "$build_major" ]; then
+        return 0
+    fi
+    highest=$(codiqo::gradle_max_java "$wrapper")
+    if [ -z "$highest" ] || [ "$build_major" -le "$highest" ]; then
+        CODIQO_GRADLE_NOTE="Gradle $wrapper runs on the build JDK $build_major."
+        return 0
+    fi
+    if [ "$highest" -lt "$CODIQO_GRADLE_PLUGIN_MIN_JAVA" ]; then
+        CODIQO_GRADLE_NOTE="warn:$label pins Gradle $wrapper, which cannot run on Java $CODIQO_GRADLE_PLUGIN_MIN_JAVA, the oldest Java the codiqo Gradle plugin runs on, so its build is expected to fail."
+        return 0
+    fi
+    gradle_home=$(codiqo::installed_jdk "$CODIQO_GRADLE_PLUGIN_MIN_JAVA" "$highest")
+    if [ -z "$gradle_home" ]; then
+        CODIQO_GRADLE_NOTE="warn:$label pins Gradle $wrapper, which runs on Java $highest at most, not on the build JDK $build_major, and no JDK from $CODIQO_GRADLE_PLUGIN_MIN_JAVA to $highest is installed as JAVA_HOME_<version>_<arch>. Install one, for example with actions/setup-java, so the build can start."
+        return 0
+    fi
+    paths="$build_home"
+    project_paths=$(sed -n 's/^[[:space:]]*org\.gradle\.java\.installations\.paths[[:space:]]*[=:][[:space:]]*//p' gradle.properties 2> /dev/null | tail -1)
+    if [ -n "$project_paths" ]; then
+        paths="$paths,$project_paths"
+    fi
+    CODIQO_GRADLE_LAUNCH=(env "JAVA_HOME=$gradle_home" "$CODIQO_BUILD_CMD")
+    CODIQO_GRADLE_JAVA_ARGS=("-Porg.gradle.java.installations.paths=$paths")
+    if [ -z "${CODIQO_IN_JAVA_HOME:-}" ]; then
+        CODIQO_GRADLE_JAVA_ARGS+=("-Pcodiqo.javaHome=$build_home")
+    fi
+    CODIQO_GRADLE_NOTE="Gradle $wrapper runs on Java $highest at most, so it runs on JDK $(codiqo::java_major "$gradle_home") ($gradle_home); the code still compiles, tests and is analysed on JDK $build_major."
+}
+
+#
+# Prints CODIQO_GRADLE_NOTE unless it repeats the last one printed, so a backfill names the Gradle
+# JDK once per change of Gradle release rather than once per commit.
+#
+codiqo::print_gradle_note() {
+    if [ -z "$CODIQO_GRADLE_NOTE" ] || [ "$CODIQO_GRADLE_NOTE" = "${CODIQO_GRADLE_NOTE_SHOWN:-}" ]; then
+        return 0
+    fi
+    case "$CODIQO_GRADLE_NOTE" in
+        warn:*) codiqo::warn "${CODIQO_GRADLE_NOTE#warn:}" ;;
+        *) codiqo::log "$CODIQO_GRADLE_NOTE" ;;
+    esac
+    CODIQO_GRADLE_NOTE_SHOWN="$CODIQO_GRADLE_NOTE"
+}
+
+#
 # Did the forked analysis worker get its submission accepted? The engine logs the backend's
 # acceptance ("accepted analysis id: ... status: ...", or the degraded variant when the build
 # failed), which is the only evidence in the step log that the deliverable was produced. The

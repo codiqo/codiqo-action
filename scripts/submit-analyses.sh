@@ -199,6 +199,8 @@ failed=0
 loop_start=$(date +%s)
 index=0
 attempt=1
+CODIQO_GRADLE_LAUNCH=()
+CODIQO_GRADLE_JAVA_ARGS=()
 
 #
 # How long to pause before retrying a commit a repository refused with HTTP 429. Maven Central's
@@ -431,7 +433,14 @@ for commit in "${commits[@]}"; do
             find . -type d -path '*/build/classes' -prune -exec rm -rf {} + 2> /dev/null || true
             find . -type d -path '*/build/jacoco' -prune -exec rm -rf {} + 2> /dev/null || true
 
-            cmd=("$CODIQO_BUILD_CMD" --console=plain --init-script "$CODIQO_GRADLE_INIT")
+            #
+            # Read from this commit's own checkout: the Gradle release it pins decides which JDK can
+            # start it (see codiqo::choose_gradle_java).
+            #
+            codiqo::choose_gradle_java "commit $commit"
+            codiqo::print_gradle_note
+
+            cmd=("${CODIQO_GRADLE_LAUNCH[@]}" --console=plain --init-script "$CODIQO_GRADLE_INIT")
             #
             # --continue is mandatory, not tidiness: codiqo caps every Test task with a timeout, and a
             # task that hits it still fails even though ordinary test failures are ignored. Without it
@@ -459,6 +468,7 @@ for commit in "${commits[@]}"; do
             progress="$CODIQO_LOGS_DIR/progress-${commit}.tsv"
             rm -f "$progress"
             cmd+=("-Pcodiqo.buildProgressFile=${progress}")
+            cmd+=(${CODIQO_GRADLE_JAVA_ARGS[@]+"${CODIQO_GRADLE_JAVA_ARGS[@]}"})
 
             rc=0
             log="$CODIQO_LOGS_DIR/submit-${commit}.log"
@@ -472,7 +482,7 @@ for commit in "${commits[@]}"; do
                 # the loop force-checks-out the next one. Reap the daemon before that happens.
                 #
                 codiqo::log "stopping the Gradle daemon after a killed build."
-                "$CODIQO_BUILD_CMD" --stop > /dev/null 2>&1 || true
+                "${CODIQO_GRADLE_LAUNCH[@]}" --stop > /dev/null 2>&1 || true
             fi
             codiqo::emit_log_warnings "$log"
         else
