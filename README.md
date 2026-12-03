@@ -78,7 +78,8 @@ built a Java model (see Troubleshooting).
 - **A JDK that can build your project, Java 21 or newer.** The plugin declares
   `requiredJavaVersion` 21, so Maven refuses to run it on anything older. Set `java-version`
   accordingly, or `''` to manage the JDK yourself. Under `build-tool: gradle` the same JDK runs
-  every analysed commit's own wrapper, so a newer one is not automatically better.
+  every analysed commit's own wrapper unless that commit's Gradle release is too old for it; see
+  the Gradle section.
 - **Java 25 for the language server.** From jdt.ls 1.62.0, the plugin's default, the Eclipse JDT
   language server needs Java 25 or newer. The action installs it beside your build's JDK
   (`jdtls-java-version`, default `25`) and gives it to the language server alone, so your project keeps
@@ -182,9 +183,15 @@ action before the steps that modify the checkout, and do not run other steps con
 does not skip them the way it does on Maven; it only drops jacoco and the coverage analysis. To skip
 tests under Gradle, set `gradle-tasks` to something cheaper (`classes`) or to `''`.
 
-**The JDK has to suit every wrapper you analyse.** Each commit runs its own `./gradlew`, and a
-Gradle release refuses a JDK newer than it knows about. Backfilling a window that spans a Gradle
-upgrade may need `java-version` lowered to what the oldest wrapper accepts.
+**An old wrapper runs on an older JDK.** Each commit runs its own `./gradlew`, and a Gradle release
+refuses a JDK newer than it knows about: Gradle 8.14.1 fails on JDK 25 with "Unsupported class file
+major version 69". When the build JDK is too new for a commit's Gradle, that Gradle runs on the newest
+installed JDK it supports, from Java 21 up, found through the `JAVA_HOME_<version>_<arch>` variables
+that GitHub's runner images and `actions/setup-java` set. The build JDK stays a toolchain
+installation and the analysis JDK, so the code still compiles, tests and is analysed on it. GitHub's
+Ubuntu images ship JDK 21; on another runner, install one beside your build JDK, or the run warns
+and builds those commits on the build JDK. A project with daemon JVM criteria
+(`gradle/gradle-daemon-jvm.properties`) keeps choosing Gradle's JDK itself.
 
 **A few inputs are Maven-only.** There is no time machine (`time-machine` is ignored), so a historical
 commit resolves today's snapshot dependencies rather than the ones current at the time. The inputs about
@@ -262,7 +269,7 @@ every commit is excluded. There are no other review switches. It works with Mave
 | Input | Default | Description |
 | --- | --- | --- |
 | `codiqo-version` | `1.0-SNAPSHOT` | Plugin version. Codiqo is pre-1.0, so a snapshot repository is added automatically. |
-| `java-version` | `21` | JDK to install, 21 or newer — the plugin's floor, not the newest release. `''` skips JDK setup entirely. Under `build-tool: gradle` this JDK also runs each analysed commit's own wrapper, and a Gradle release rejects JDKs newer than itself, so raise it only as far as your oldest wrapper allows. |
+| `java-version` | `21` | JDK to install, 21 or newer — the plugin's floor, not the newest release. `''` skips JDK setup entirely. Under `build-tool: gradle` this JDK also runs each analysed commit's own wrapper, except one whose Gradle release predates it, which runs on an older installed JDK (see the Gradle section). |
 | `java-distribution` | `temurin` | Passed to `actions/setup-java`. |
 | `java-home` | `''` | Explicit JDK for the per-commit build, and for the language server when neither `jdtls-java-home` nor `jdtls-java-version` gives it one. |
 | `jdtls-java-version` | `25` | Java release the Eclipse JDT language server runs on, beside the JDK that builds the project: from jdt.ls 1.62.0, the plugin's default, the server needs Java 25 or newer. On GitHub it is installed with `actions/setup-java`, or taken from `java-version` when the two are equal; on GitLab the image's JDK serves when it is this release or newer, and otherwise Temurin's latest build is downloaded, SHA-256 checked and cached. Either way the plugin gets that JDK's home as `codiqo.jdtlsJavaHome`. `''` runs the server on the build's JDK, which must then be 25 or newer. |
@@ -274,7 +281,7 @@ every commit is excluded. There are no other review switches. It works with Mave
 | `gradle-args` | `''` | Extra Gradle arguments, one per line. The counterpart of `maven-args`, which is never passed to Gradle. Gradle only. |
 | `analysis-max-heap` | `''` (plugin default `8g`) | Heap for the forked analysis JVM. The project's `org.gradle.jvmargs` does not size it. Gradle only. |
 | `maven-command` | `auto` | `auto` prefers `./mvnw`, else `mvn`. |
-| `maven-version` | `3.9.16` | Apache Maven installed from Maven Central (SHA-512 checked) and put first on PATH, so every run builds with the same Maven. The forked build inherits it unless `maven-home` is set. A project's `./mvnw` still wins under `maven-command: auto`. `''` uses the runner's Maven. Maven only. |
+| `maven-version` | `3.9.16` | Apache Maven installed from Maven Central (SHA-512 checked) and put first on PATH, so every run builds with the same Maven. The forked build inherits it unless `maven-home` is set. A project's `./mvnw` still wins under `maven-command: auto`. `''` uses the runner's Maven. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes. |
 | `maven-home` | `''` | Maven home for the forked build. Maven only. |
 | `jdtls-version` | `''` | Language server version override. |
 | `jdtls-use-snapshot` | `false` | Resolve the language server from Eclipse's snapshot channel; `jdtls-version` is then ignored. |
@@ -336,7 +343,7 @@ not fit — so lowering `per-commit-timeout` shortens the run instead of failing
 | `time-machine` | `true` | Resolve a historical commit's snapshot dependencies as of that commit. Maven only. |
 | `dump-analysis` | `true` | Write the submission document to disk. Without `analysis-output-directory` it lands in a runner temporary file and is not collected. |
 | `analysis-output-directory` | `''` | Where the dumped submission document is written. Point it inside the log directory to have it uploaded; one document per commit, so mind artifact size. Scoring is server-side here, so no local HTML report is produced. |
-| `stop-on-first-failure` | `true` | Stop at the first commit that genuinely fails to analyse (timeout, OOM, failed analysis run). Commits codiqo excludes do not count. A failure that halts the project in Codiqo stops the run either way. |
+| `stop-on-first-failure` | `true` | Stop at the first commit that genuinely fails to analyse (timeout, OOM, failed analysis run). Commits codiqo excludes do not count. A failure that halts the project in Codiqo stops the run either way. A commit that a repository refuses with HTTP 429 (Too Many Requests) is retried once after a ten-minute pause; if it fails again, the run stops either way, and the commits left unattempted stay pending for the next run. |
 | `require-full-history` | `true` | Refuse to run on a shallow or filtered clone. |
 | `skip-on-build-failure` | `true` | Record a commit whose build fails as an exclusion. Turn off and a failed or timed-out build fails the step instead. |
 | `fail-on-uninstrumented-module` | `true` | Fail when a module with tests produced no coverage data, which usually means the coverage agent never attached. |

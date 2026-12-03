@@ -17,7 +17,16 @@ codiqo::read_lines_into user_props "$CODIQO_WORK_DIR/build-props"
 # line; both plugins resolve it via io.codiqo.util.Env.
 #
 if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
-    cmd=("$CODIQO_BUILD_CMD" --console=plain --init-script "$CODIQO_GRADLE_INIT")
+    #
+    # Indexing runs the checked-out commit's own Gradle, which may predate the build JDK as an
+    # analysed commit's can (see codiqo::choose_gradle_java).
+    #
+    CODIQO_GRADLE_LAUNCH=()
+    CODIQO_GRADLE_JAVA_ARGS=()
+    codiqo::choose_gradle_java "the checked-out commit"
+    codiqo::print_gradle_note
+    cmd=("${CODIQO_GRADLE_LAUNCH[@]}" --console=plain --init-script "$CODIQO_GRADLE_INIT")
+    cmd+=(${CODIQO_GRADLE_JAVA_ARGS[@]+"${CODIQO_GRADLE_JAVA_ARGS[@]}"})
     cmd+=(${extra_args[@]+"${extra_args[@]}"})
     #
     # The project properties belong on this invocation too, not only on the submit one: a build

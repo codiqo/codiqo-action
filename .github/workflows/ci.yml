@@ -349,3 +349,197 @@ jobs:
             echo "FAIL: malformed settings.xml was accepted"; exit 1
           fi
           echo "ok: settings.xml merge behaves"
+
+      # Maven Central throttles busy addresses with HTTP 429 for minutes at a time, and a hosted runner
+      # shares its address. A 429, a 5xx or no response is waited out; a 404 is final at once; and the
+      # last status reaches setup-maven.sh, whose message must not blame maven-version for a rate limit.
+      - name: downloads wait out a rate limit but not a missing file
+        run: |
+          set -euo pipefail
+          . scripts/lib.sh
+          work="$(mktemp -d)"
+          mkdir "$work/bin"
+          # a curl that answers each call with the next status in $work/plan, and counts its calls
+          cat > "$work/bin/curl" <<'SH'
+          #!/usr/bin/env bash
+          n=$(($(cat "$FAKE_DIR/calls" 2> /dev/null || echo 0) + 1))
+          echo "$n" > "$FAKE_DIR/calls"
+          status=$(sed -n "${n}p" "$FAKE_DIR/plan")
+          out='' headers=''
+          while [ $# -gt 0 ]; do
+            case "$1" in -o) out="$2"; shift ;; -D) headers="$2"; shift ;; esac
+            shift
+          done
+          printf 'HTTP/1.1 %s\r\n%s\r\n\r\n' "$status" "${FAKE_RETRY_AFTER:+Retry-After: $FAKE_RETRY_AFTER}" > "$headers"
+          printf '%s' "$status"
+          if [ "$status" = 200 ]; then printf 'payload' > "$out"; exit 0; fi
+          echo "curl: (22) The requested URL returned error: $status" >&2
+          exit 22
+          SH
+          chmod +x "$work/bin/curl"
+          export PATH="$work/bin:$PATH" FAKE_DIR="$work"
+          plan() { printf '%s\n' "$@" > "$work/plan"; rm -f "$work/calls"; }
+          # fetch <statuses...>: one download against that plan, as "<exit> <calls> <last status>"
+          fetch() {
+            plan "$@"
+            local rc=0
+            CODIQO_DOWNLOAD_RETRY_DELAYS="0 0 0" codiqo::download https://example.invalid/a "$work/out" > "$work/log" 2>&1 || rc=$?
+            echo "$rc $(cat "$work/calls") $CODIQO_DOWNLOAD_STATUS"
+          }
+          same() {
+            [ "$1" = "$2" ] || { echo "FAIL: got '$1', wanted '$2'"; cat "$work/log"; exit 1; }
+          }
+          same "$(fetch 429 503 200)" '0 3 200'
+          same "$(fetch 000 200)" '0 2 200'
+          same "$(fetch 429 429 429 429)" '1 4 429'
+          same "$(fetch 404)" '1 1 404'
+          same "$(fetch 403)" '1 1 403'
+          # a longer Retry-After from the server wins over the configured pause
+          plan 429 200
+          FAKE_RETRY_AFTER=1 CODIQO_DOWNLOAD_RETRY_DELAYS=0 codiqo::download https://example.invalid/a "$work/out" > "$work/log"
+          grep -q 'retry 1 of 1 in 1s' "$work/log" || { echo "FAIL: Retry-After was ignored"; cat "$work/log"; exit 1; }
+          # setup-maven.sh names the cause: a missing version and a rate limit read differently
+          maven() {
+            plan "$@"
+            env CODIQO_IN_MAVEN_VERSION=3.9.16 CODIQO_WORK_DIR="$work/w" CODIQO_TOOL_CACHE="$work/tools" \
+              CODIQO_DOWNLOAD_RETRY_DELAYS=0 ./scripts/setup-maven.sh 2>&1 || true
+          }
+          case "$(maven 404)" in
+            *'::error::Maven Central has no '*'(HTTP 404). Check maven-version'*) ;;
+            *) echo "FAIL: a 404 did not point at maven-version"; maven 404; exit 1 ;;
+          esac
+          case "$(maven 429 429)" in
+            *'::error::Maven Central kept refusing '*'HTTP 429 (Too Many Requests)'*) ;;
+            *) echo "FAIL: a 429 was not reported as a rate limit"; maven 429 429; exit 1 ;;
+          esac
+          echo "ok: downloads retry what is worth retrying and name the cause"
+
+      # One rate limit used to fail the rest of a backfill: the builds after it failed in seconds each.
+      # A commit refused with HTTP 429 is retried once after a pause; a second failure stops the run,
+      # whatever stop-on-first-failure says; and an ordinary failure is neither retried nor stops it.
+      - name: a rate-limited commit is retried once, then the run stops
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          # a Maven whose outcome per commit and attempt comes from $work/plan, and that records its calls
+          cat > "$work/mvn" <<'SH'
+          #!/usr/bin/env bash
+          for arg; do case "$arg" in -Dcodiqo.commitId=*) commit="${arg#*=}" ;; esac; done
+          echo "$commit" >> "$FAKE_DIR/calls"
+          n=$(grep -c "^$commit\$" "$FAKE_DIR/calls")
+          case "$(awk -v k="$commit:$n" '$1 == k { print $2 }' "$FAKE_DIR/plan")" in
+            429) echo "[ERROR] Failed to read artifact descriptor: status code: 429, reason phrase: Too Many Requests (429)"; echo "[INFO] BUILD FAILURE"; exit 1 ;;
+            fail) echo "[ERROR] COMPILATION ERROR"; echo "[INFO] BUILD FAILURE"; exit 1 ;;
+            *) echo "[INFO] BUILD SUCCESS" ;;
+          esac
+          SH
+          chmod +x "$work/mvn"
+          # submit <stop-on-first-failure> <commit:attempt outcome...>: analyses aaa then bbb, as "rc=<exit> calls=<builds>"
+          submit() {
+            local stop="$1" rc=0
+            shift
+            printf '%s\n' "$@" > "$work/plan"
+            : > "$work/calls"
+            printf 'aaa\nbbb\n' > "$work/missing"
+            rm -rf "$work/logs"
+            env FAKE_DIR="$work" CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" \
+              CODIQO_WORK_DIR="$work/w" CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=maven CODIQO_BUILD_CMD="$work/mvn" \
+              CODIQO_IN_VERSION=1.0 CODIQO_IN_HOTSPOTS=false CODIQO_IN_STOP_ON_FIRST_FAILURE="$stop" \
+              CODIQO_TEST_TIMEOUT_MINUTES=30 CODIQO_PER_TEST_TIMEOUT_MINUTES=15 CODIQO_BUILD_TIMEOUT_MINUTES=45 \
+              CODIQO_PER_COMMIT_TIMEOUT_SECONDS=600 CODIQO_PER_COMMIT_TIMEOUT_MINUTES=10 \
+              CODIQO_HEARTBEAT_INTERVAL=1 CODIQO_RATE_LIMIT_PAUSE_SECONDS=1 \
+              ./scripts/submit-analyses.sh > "$work/out" 2>&1 || rc=$?
+            echo "rc=$rc calls=$(tr '\n' ' ' < "$work/calls")"
+          }
+          same() {
+            [ "$1" = "$2" ] || { echo "FAIL: got '$1', wanted '$2'"; cat "$work/out"; exit 1; }
+          }
+          # the retry succeeds: both commits analysed, and the refused attempt's log is kept
+          same "$(submit false 'aaa:1 429' 'aaa:2 ok' 'bbb:1 ok')" 'rc=0 calls=aaa aaa bbb '
+          grep -q 'retrying analysis 1/2 for aaa' "$work/out" || { echo "FAIL: no retry line"; cat "$work/out"; exit 1; }
+          test -f "$work/logs/submit-aaa.rate-limited.log" || { echo "FAIL: the refused attempt's log was not kept"; exit 1; }
+          # still refused, or failing otherwise, after the pause: bbb is never attempted
+          same "$(submit false 'aaa:1 429' 'aaa:2 429' 'bbb:1 ok')" 'rc=1 calls=aaa aaa '
+          grep -q '1 commit(s) left unattempted' "$work/out" || { echo "FAIL: no unattempted count"; cat "$work/out"; exit 1; }
+          same "$(submit false 'aaa:1 429' 'aaa:2 fail' 'bbb:1 ok')" 'rc=1 calls=aaa aaa '
+          # an ordinary failure is not retried, and with stop-on-first-failure off the run goes on
+          same "$(submit false 'aaa:1 fail' 'bbb:1 ok')" 'rc=1 calls=aaa bbb '
+          echo "ok: a rate limit pauses and retries once, then stops the run"
+
+      # Each Gradle commit runs its own wrapper, and a Gradle release starts only on the Java releases
+      # that predate it: 8.14.1 on JDK 25 fails with "Unsupported class file major version 69". Such a
+      # commit runs Gradle on the newest installed JDK its release supports, while the build JDK stays
+      # a toolchain installation and the analysis worker's JDK. A commit whose Gradle accepts the build
+      # JDK, or that sets daemon JVM criteria, is left alone. env -i keeps the runner's own
+      # JAVA_HOME_<n>_X64 variables out of the JDK search.
+      - name: an old Gradle wrapper runs on an older installed JDK
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          jdk() {
+            mkdir -p "$work/jdk$1/bin"
+            printf 'JAVA_VERSION="%s.0.1"\n' "$1" > "$work/jdk$1/release"
+            printf '#!/bin/sh\nexit 0\n' > "$work/jdk$1/bin/java"
+            chmod +x "$work/jdk$1/bin/java"
+          }
+          jdk 17; jdk 21; jdk 25
+          repo="$work/repo"
+          mkdir -p "$repo/gradle/wrapper"
+          cd "$repo"
+          git -c init.defaultBranch=main init -q
+          # a wrapper that records the JDK it was started with and its arguments, one line per build
+          cat > gradlew <<'SH'
+          #!/usr/bin/env bash
+          echo "$JAVA_HOME|$*" >> "$FAKE_DIR/calls"
+          echo "BUILD SUCCESSFUL"
+          SH
+          chmod +x gradlew
+          wrapper() { echo "distributionUrl=https\://services.gradle.org/distributions/gradle-$1-bin.zip" > gradle/wrapper/gradle-wrapper.properties; }
+          commit() { git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "$1" && git rev-parse HEAD; }
+          wrapper 8.14.1
+          echo 'org.gradle.java.installations.paths=/opt/project-jdk' > gradle.properties
+          old=$(commit old)
+          wrapper 9.4.1
+          new=$(commit new)
+          wrapper 8.14.1
+          echo 'toolchainVersion=21' > gradle/gradle-daemon-jvm.properties
+          criteria=$(commit criteria)
+          printf '%s\n' "$old" "$new" "$criteria" > "$work/missing"
+          : > "$work/calls"
+          submit() {
+            env -i PATH="$PATH" HOME="$HOME" FAKE_DIR="$work" JAVA_HOME="$work/jdk25" "$@" \
+              CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+              CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew \
+              CODIQO_GRADLE_INIT="$work/init.gradle" CODIQO_GRADLE_TASKS=test CODIQO_IN_VERSION=1.0 CODIQO_IN_HOTSPOTS=false \
+              CODIQO_TEST_TIMEOUT_MINUTES=30 CODIQO_PER_TEST_TIMEOUT_MINUTES=15 CODIQO_BUILD_TIMEOUT_MINUTES=45 \
+              CODIQO_PER_COMMIT_TIMEOUT_SECONDS=600 CODIQO_PER_COMMIT_TIMEOUT_MINUTES=10 CODIQO_HEARTBEAT_INTERVAL=1 \
+              "$GITHUB_WORKSPACE/scripts/submit-analyses.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          }
+          build() { grep -e "-Pcodiqo.commitId=$1" "$work/calls"; }
+          fail() { echo "FAIL: $*"; cat "$work/calls" "$work/out"; exit 1; }
+          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_21_X64="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25"
+          # Gradle 8.14.1 starts on JDK 21 (not 17, below the plugin's floor), and finds JDK 25 and the project's own JDK
+          case "$(build "$old")" in
+            "$work/jdk21|"*"-Porg.gradle.java.installations.paths=$work/jdk25,/opt/project-jdk"*"-Pcodiqo.javaHome=$work/jdk25"*) ;;
+            *) fail "the 8.14.1 commit did not run Gradle on JDK 21 with JDK 25 as its toolchain" ;;
+          esac
+          case "$(build "$new")" in
+            "$work/jdk25|"*installations.paths*) fail "the 9.4.1 commit was given an installation path" ;;
+            "$work/jdk25|"*) ;;
+            *) fail "the 9.4.1 commit did not run Gradle on the build JDK" ;;
+          esac
+          case "$(build "$criteria")" in
+            "$work/jdk25|"*installations.paths*) fail "daemon JVM criteria were overridden" ;;
+            "$work/jdk25|"*) ;;
+            *) fail "daemon JVM criteria were overridden" ;;
+          esac
+          grep -q "Gradle 8.14.1 runs on Java 24 at most, so it runs on JDK 21" "$work/out" || fail "the JDK choice was not explained"
+          test "$(git rev-parse HEAD)" = "$criteria" || fail "the workspace was not restored"
+          # no JDK the release can run on: the build JDK is kept, with a warning that says what to install
+          printf '%s\n' "$old" > "$work/missing"
+          : > "$work/calls"
+          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_25_X64="$work/jdk25"
+          case "$(build "$old")" in "$work/jdk25|"*) ;; *) fail "the build JDK was not kept when no older JDK fits" ;; esac
+          grep -q '::warning::commit .* pins Gradle 8.14.1, which runs on Java 24 at most.*no JDK from 21 to 24 is installed' "$work/out" \
+            || fail "no warning named the missing JDK"
+          echo "ok: each Gradle wrapper starts on a JDK its release supports"
