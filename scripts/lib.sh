@@ -373,6 +373,8 @@ codiqo::installed_jdk() {
 # run inside that build, and are compiled for Java 21.
 #
 CODIQO_PLUGIN_MIN_JAVA=25
+# read by the scripts that source this library, which shellcheck does not follow back
+# shellcheck disable=SC2034
 CODIQO_BUILD_MIN_JAVA=21
 
 #
@@ -380,6 +382,7 @@ CODIQO_BUILD_MIN_JAVA=21
 # the most the server returns (the limit parameter's maximum in codiqo's API), far more than max-commits-per-run,
 # so the commits it drops hide the ones after them only past ten thousand.
 #
+# shellcheck disable=SC2034 # read by index-commits.sh
 CODIQO_GRADLE_LISTING_LIMIT=10000
 
 #
@@ -397,6 +400,18 @@ CODIQO_GRADLE_TOOLCHAIN_PROPERTY="codiqo.action.buildJavaRelease"
 if [ "${CODIQO_BUILD_TOOL:-maven}" != "gradle" ] && [ -n "${CODIQO_MAVEN_JAVA_HOME:-}" ]; then
     export JAVA_HOME="$CODIQO_MAVEN_JAVA_HOME"
 fi
+
+#
+# The JDK the build uses: JAVA_HOME, else the home of the java on PATH (a self-hosted runner or a GitLab image may set
+# no JAVA_HOME), else nothing.
+#
+codiqo::build_java_home() {
+    if [ -n "${JAVA_HOME:-}" ]; then
+        printf '%s' "$JAVA_HOME"
+    elif command -v java > /dev/null 2>&1; then
+        java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p' | head -n 1 || true
+    fi
+}
 
 #
 # The JDK that runs the checked-out commit's own Gradle wrapper. Each commit builds with the Gradle
@@ -426,18 +441,6 @@ fi
 #
 # the arrays are read by the scripts that source this library, which shellcheck does not follow back
 # shellcheck disable=SC2034
-#
-# The JDK the build uses: JAVA_HOME, else the home of the java on PATH (a self-hosted runner or a GitLab image may set
-# no JAVA_HOME), else nothing.
-#
-codiqo::build_java_home() {
-    if [ -n "${JAVA_HOME:-}" ]; then
-        printf '%s' "$JAVA_HOME"
-    elif command -v java > /dev/null 2>&1; then
-        java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p' | head -n 1 || true
-    fi
-}
-
 codiqo::choose_gradle_java() {
     local label="$1" wrapper="" highest="" gradle_name build_home build_major criteria_java gradle_home gradle_major project_paths properties paths
     CODIQO_GRADLE_LAUNCH=("$CODIQO_BUILD_CMD")

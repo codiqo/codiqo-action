@@ -161,7 +161,7 @@ if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ] && [ "$CODIQO_BUILD_CMD" = "./gr
             *)
                 case "$known" in
                     *" $blob="*)
-                        entry="${known#* $blob=}"
+                        entry="${known#* "$blob"=}"
                         entry="${entry%% *}"
                         ;;
                     *)
