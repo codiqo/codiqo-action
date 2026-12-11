@@ -25,7 +25,7 @@ inputs:
     required: false
     default: '1.0-SNAPSHOT'
   java-version:
-    description: 'JDK to install. Set to an empty string to skip JDK setup entirely, for example when the workflow already ran actions/setup-java or the runner has a pre-provisioned JDK. It must be able to build your project, and it must be Java 21 or newer: codiqo-maven-plugin declares requiredJavaVersion 21, and Maven refuses to execute a plugin whose prerequisite the running JDK cannot meet. The default is that floor rather than the newest release, so raise it when your project needs a newer toolchain. The Eclipse JDT language server runs on a JDK of its own, which jdtls-java-version installs. Under build-tool: gradle it is also the JDK every analysed commit''s own wrapper runs on, except a commit whose Gradle release predates it: that Gradle runs on the newest installed JDK it supports (a JAVA_HOME_<version>_<arch> variable, Java 21 or newer), while this JDK stays the build''s toolchain and the analysis JDK.'
+    description: 'JDK to install as the build''s JDK. Set to an empty string to skip JDK setup entirely, for example when the workflow already ran actions/setup-java or the runner has a pre-provisioned JDK. It must be able to build your project, and it must be Java 21 or newer: codiqo''s test agent and Maven extensions run inside each commit''s build. The default is that floor rather than the newest release, so raise it when your project needs a newer toolchain. codiqo itself (both plugins, the analysis and the Eclipse JDT language server) runs on Java 25 or newer: when this JDK is older, Maven, and every commit''s Gradle, start on the newest installed JDK of Java 25 or newer, normally the one jdtls-java-version installs, and this JDK stays the build''s: Maven forks each commit''s build on it (-Dcodiqo.javaHome, unless java-home names another), and Gradle finds it as a toolchain installation (a Gradle project that declares no toolchain is given its release as the toolchain). Under build-tool: gradle it is otherwise the JDK every analysed commit''s own wrapper runs on, except a commit whose Gradle release predates it: that Gradle runs on the newest installed JDK it supports (a JAVA_HOME_<version>_<arch> variable, Java 25 or newer), while this JDK stays the build''s toolchain and the analysis JDK. A commit whose Gradle is older than 9.1 runs on no Java the codiqo Gradle plugin runs on, and is skipped with a warning.'
     required: false
     default: '21'
   java-distribution:
@@ -33,11 +33,11 @@ inputs:
     required: false
     default: 'temurin'
   java-home:
-    description: 'Explicit JDK home for the per-commit build (-Dcodiqo.javaHome), and for the language server when neither jdtls-java-home nor jdtls-java-version gives it one. Left empty they inherit JAVA_HOME and the java on PATH.'
+    description: 'Explicit JDK home for the per-commit build (-Dcodiqo.javaHome), and for the language server when neither jdtls-java-home nor jdtls-java-version gives it one. Left empty they inherit JAVA_HOME and the java on PATH. Under build-tool: gradle it runs only the analysis, so it must be Java 25 or newer.'
     required: false
     default: ''
   jdtls-java-version:
-    description: 'Java release the Eclipse JDT language server runs on, beside the JDK that builds the project and without becoming the default JDK: from jdt.ls 1.62.0, the plugin''s default, the server needs Java 25 or newer, while the project keeps building on its own JDK. On GitHub it is installed with actions/setup-java, or taken from java-version when the two are equal; on GitLab the image''s JDK serves when it is this release or newer, and otherwise Temurin''s latest build of it is downloaded (SHA-256 checked) and cached. Either way the plugin gets that JDK''s home as -Dcodiqo.jdtlsJavaHome. Ignored when jdtls-java-home is set; an empty string runs the server on the build''s JDK, which must then be Java 25 or newer.'
+    description: 'Java release the Eclipse JDT language server runs on, beside the JDK that builds the project and without becoming the default JDK: from jdt.ls 1.62.0, the plugin''s default, the server needs Java 25 or newer, while the project keeps building on its own JDK. When the build''s JDK (java-version, or the job image''s on GitLab) is older than Java 25, Maven and Gradle start on this JDK too, since codiqo''s plugins need Java 25. On GitHub it is installed with actions/setup-java, or taken from java-version when the two are equal; on GitLab the image''s JDK serves when it is this release or newer, and otherwise Temurin''s latest build of it is downloaded (SHA-256 checked) and cached. Either way the plugin gets that JDK''s home as -Dcodiqo.jdtlsJavaHome. Ignored when jdtls-java-home is set; an empty string runs the server on the build''s JDK, which must then be Java 25 or newer.'
     required: false
     default: '25'
   jdtls-java-home:
@@ -75,7 +75,7 @@ inputs:
   maven-version:
     description: 'Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project''s ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes.'
     required: false
-    default: '3.9.16'
+    default: '3.10.3'
   maven-home:
     description: 'Maven home for the forked per-commit build (-Dcodiqo.mavenHome). Maven only.'
     required: false
@@ -429,6 +429,9 @@ outputs:
   failed-count:
     description: 'Number of commits that failed.'
     value: ${{ steps.submit.outputs.failed-count }}
+  skipped-count:
+    description: 'Number of listed commits left unanalysed because they pin a Gradle release older than 9.1, which the codiqo Gradle plugin cannot run on (build-tool: gradle only). They are left out before max-commits-per-run applies, and listed again on every run.'
+    value: ${{ steps.index.outputs.skipped-count }}
   abort-reason:
     description: 'Why the run was aborted before its last commit: the cause and trace of a halt the plugin reported, or of the halt recorded for a run killed by the per-commit deadline; empty when the run was not aborted.'
     value: ${{ steps.submit.outputs.abort-reason }}
@@ -508,6 +511,18 @@ runs:
         set-default: false
 
     #
+    # codiqo-maven-plugin needs Java 25: when java-version is older, Maven moves to the language server's
+    # JDK for every later step, and java-version's JDK stays the one each commit is built on.
+    #
+    - name: Start Maven on a JDK codiqo runs on
+      if: inputs.build-tool != 'gradle'
+      shell: bash
+      run: "$GITHUB_ACTION_PATH/scripts/choose-maven-jdk.sh"
+      env:
+        CODIQO_IN_JAVA_HOME: ${{ inputs.java-home }}
+        CODIQO_IN_JDTLS_JAVA_HOME: ${{ inputs.jdtls-java-home || steps.jdtls-java.outputs.path || (inputs.jdtls-java-version != '' && steps.java.outputs.path) || '' }}
+
+    #
     # The Maven archive is immutable per version, so it is cached rather than fetched from Maven
     # Central on every run: Central rate-limits busy addresses, and a hosted runner shares its
     # address with other jobs. setup-maven.sh installs into this same directory and reuses it.
@@ -582,6 +597,8 @@ runs:
         CODIQO_IN_INDEX_REF: ${{ inputs.index-ref }}
         CODIQO_IN_API_CONNECT_TIMEOUT: ${{ inputs.api-connect-timeout-seconds }}
         CODIQO_IN_API_READ_TIMEOUT: ${{ inputs.api-read-timeout-seconds }}
+        CODIQO_IN_JAVA_HOME: ${{ inputs.java-home }}
+        CODIQO_IN_JDTLS_JAVA_HOME: ${{ inputs.jdtls-java-home || steps.jdtls-java.outputs.path || (inputs.jdtls-java-version != '' && steps.java.outputs.path) || '' }}
         CODIQO_IN_JDTLS_VERSION: ${{ inputs.jdtls-version }}
         CODIQO_IN_JDTLS_USE_SNAPSHOT: ${{ inputs.jdtls-use-snapshot }}
 
@@ -736,4 +753,5 @@ runs:
         CODIQO_SUMMARY_MISSING: ${{ steps.index.outputs.missing-count }}
         CODIQO_SUMMARY_ANALYSED: ${{ steps.submit.outputs.analysed-count }}
         CODIQO_SUMMARY_FAILED: ${{ steps.submit.outputs.failed-count }}
+        CODIQO_SUMMARY_SKIPPED: ${{ steps.index.outputs.skipped-count }}
         CODIQO_SUMMARY_ABORT: ${{ steps.submit.outputs.abort-reason }}

@@ -466,13 +466,169 @@ jobs:
           same "$(submit false 'aaa:1 fail' 'bbb:1 ok')" 'rc=1 calls=aaa bbb '
           echo "ok: a rate limit pauses and retries once, then stops the run"
 
-      # Each Gradle commit runs its own wrapper, and a Gradle release starts only on the Java releases
-      # that predate it: 8.14.1 on JDK 25 fails with "Unsupported class file major version 69". Such a
-      # commit runs Gradle on the newest installed JDK its release supports, while the build JDK stays
-      # a toolchain installation and the analysis worker's JDK. A commit whose Gradle accepts the build
-      # JDK, or that sets daemon JVM criteria, is left alone. env -i keeps the runner's own
-      # JAVA_HOME_<n>_X64 variables out of the JDK search.
-      - name: an old Gradle wrapper runs on an older installed JDK
+      # Each Gradle commit runs its own wrapper, which must start on a Java both its release and the
+      # codiqo Gradle plugin (Java 25) run on. A commit pinning a release older than 9.1 runs on no such
+      # Java and is skipped, and the index drops such commits before max-commits-per-run applies. A build
+      # JDK older than 25 moves Gradle up, and a project without a toolchain is given the build JDK's
+      # release as its toolchain; a build JDK newer than the release supports moves Gradle down and stays
+      # the analysis JDK. Either way the build JDK stays a toolchain installation. A commit whose Gradle
+      # accepts the build JDK, or that sets daemon JVM criteria, is left alone. env -i keeps the runner's
+      # own JAVA_HOME_<n>_X64 variables out of the JDK search, and GRADLE_USER_HOME the developer's own
+      # gradle.properties out of the toolchain installations.
+      - name: each Gradle wrapper starts on a JDK both its release and the plugin run on
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          jdk() {
+            mkdir -p "$work/jdk$1/bin"
+            printf 'JAVA_VERSION="%s.0.1"\n' "$1" > "$work/jdk$1/release"
+            printf '#!/bin/sh\nexit 0\n' > "$work/jdk$1/bin/java"
+            chmod +x "$work/jdk$1/bin/java"
+          }
+          jdk 21; jdk 25; jdk 26; jdk 27
+          mkdir -p "$work/gradle-home"
+          echo 'org.gradle.java.installations.paths=/opt/user-jdk' > "$work/gradle-home/gradle.properties"
+          repo="$work/repo"
+          mkdir -p "$repo/gradle/wrapper"
+          cd "$repo"
+          git -c init.defaultBranch=main init -q
+          # a wrapper that records the JDK it was started with and its arguments, one line per build
+          cat > gradlew <<'SH'
+          #!/usr/bin/env bash
+          echo "$JAVA_HOME|$*" >> "$FAKE_DIR/calls"
+          # as the index task does, it writes the listed commits where it was told to
+          for arg in "$@"; do
+            case "$arg" in -Pcodiqo.indexOutputFile=*) cp "$FAKE_DIR/listed" "${arg#*=}" ;; esac
+          done
+          echo "BUILD SUCCESSFUL"
+          SH
+          chmod +x gradlew
+          wrapper() { echo "distributionUrl=https\://services.gradle.org/distributions/gradle-$1-bin.zip" > gradle/wrapper/gradle-wrapper.properties; }
+          commit() { git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "$1" && git rev-parse HEAD; }
+          wrapper 8.14.1
+          echo 'org.gradle.java.installations.paths=/opt/project-jdk' > gradle.properties
+          old=$(commit old)
+          wrapper 9.1.0
+          floor=$(commit floor)
+          wrapper 9.4.1
+          new=$(commit new)
+          echo 'toolchainVersion=25' > gradle/gradle-daemon-jvm.properties
+          criteria=$(commit criteria)
+          submit() {
+            local build_jdk="$1"
+            shift
+            : > "$work/calls"
+            env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/gradle-home" FAKE_DIR="$work" JAVA_HOME="$work/jdk$build_jdk" "$@" \
+              CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+              CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew \
+              CODIQO_GRADLE_INIT="$work/init.gradle" CODIQO_GRADLE_TASKS=test CODIQO_IN_VERSION=1.0 CODIQO_IN_HOTSPOTS=false \
+              CODIQO_TEST_TIMEOUT_MINUTES=30 CODIQO_PER_TEST_TIMEOUT_MINUTES=15 CODIQO_BUILD_TIMEOUT_MINUTES=45 \
+              CODIQO_PER_COMMIT_TIMEOUT_SECONDS=600 CODIQO_PER_COMMIT_TIMEOUT_MINUTES=10 CODIQO_HEARTBEAT_INTERVAL=1 \
+              "$GITHUB_WORKSPACE/scripts/submit-analyses.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          }
+          build() { grep -e "-Pcodiqo.commitId=$1" "$work/calls" || true; }
+          fail() { echo "FAIL: $*"; cat "$work/calls" "$work/out"; exit 1; }
+          installed=(JAVA_HOME_21_X64="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25" JAVA_HOME_26_X64="$work/jdk26" JAVA_HOME_27_X64="$work/jdk27")
+          # a build JDK newer than the commit's Gradle supports
+          printf '%s\n' "$old" "$floor" "$new" "$criteria" > "$work/missing"
+          submit 27 "${installed[@]}"
+          # Gradle 8.14.1 runs on no Java the plugin runs on: skipped, neither built nor failed
+          test -z "$(build "$old")" || fail "the 8.14.1 commit was built"
+          grep -q "::warning::skipping commit $old: commit $old pins Gradle 8.14.1, which runs on Java 24 at most, while the codiqo Gradle plugin needs Java 25" "$work/out" \
+            || fail "no warning named the skipped commit's Gradle"
+          grep -q "1 skipped for a Gradle release older than 9.1" "$work/out" || fail "the skip was not counted"
+          case "$(build "$floor")" in
+            "$work/jdk25|"*"-Porg.gradle.java.installations.paths=$work/jdk27,/opt/user-jdk,/opt/project-jdk"*"-Pcodiqo.javaHome=$work/jdk27"*) ;;
+            *) fail "the 9.1.0 commit did not run Gradle on JDK 25 with JDK 27 as its toolchain and analysis JDK" ;;
+          esac
+          case "$(build "$new")" in
+            "$work/jdk26|"*"-Porg.gradle.java.installations.paths=$work/jdk27,/opt/user-jdk,/opt/project-jdk"*"-Pcodiqo.javaHome=$work/jdk27"*) ;;
+            *) fail "the 9.4.1 commit did not run Gradle on JDK 26, the newest it supports" ;;
+          esac
+          case "$(build "$criteria")" in
+            "$work/jdk27|"*installations.paths*) fail "daemon JVM criteria were overridden" ;;
+            "$work/jdk27|"*) ;;
+            *) fail "daemon JVM criteria were overridden" ;;
+          esac
+          grep -q "Gradle 9.1.0 runs on Java 25 at most, so it runs on JDK 25" "$work/out" || fail "the JDK choice was not explained"
+          if grep -q 'buildJavaRelease' "$work/calls"; then fail "a Gradle moved down to an older JDK was given the newer build JDK as the default toolchain"; fi
+          test "$(git rev-parse HEAD)" = "$criteria" || fail "the workspace was not restored"
+          # a build JDK older than the plugin's Java: Gradle and the analysis move up, the build JDK stays a toolchain
+          printf '%s\n' "$floor" "$new" > "$work/missing"
+          submit 21 "${installed[@]}"
+          case "$(build "$floor")" in
+            "$work/jdk25|"*codiqo.javaHome*) fail "the analysis was sent to a JDK older than the plugin's" ;;
+            "$work/jdk25|"*"-Porg.gradle.java.installations.paths=$work/jdk21,/opt/user-jdk,/opt/project-jdk -Pcodiqo.action.buildJavaRelease=21"*) ;;
+            *) fail "the 9.1.0 commit did not run Gradle on JDK 25 with the build JDK 21 as its toolchain" ;;
+          esac
+          case "$(build "$new")" in
+            "$work/jdk26|"*codiqo.javaHome*) fail "the analysis was sent to a JDK older than the plugin's" ;;
+            "$work/jdk26|"*"-Porg.gradle.java.installations.paths=$work/jdk21,/opt/user-jdk,/opt/project-jdk -Pcodiqo.action.buildJavaRelease=21"*) ;;
+            *) fail "the 9.4.1 commit did not run Gradle on JDK 26 with the build JDK 21 as its toolchain" ;;
+          esac
+          grep -q "the codiqo Gradle plugin needs Java 25 or newer, so Gradle 9.4.1 runs on JDK 26" "$work/out" || fail "the move to Java 25 was not explained"
+          # no JDK the plugin and the release both run on: the build JDK is kept, with a warning that says what to install
+          printf '%s\n' "$new" > "$work/missing"
+          submit 21 JAVA_HOME_21_X64="$work/jdk21"
+          case "$(build "$new")" in "$work/jdk21|"*) ;; *) fail "the build JDK was not kept when no JDK fits" ;; esac
+          grep -q '::warning::commit .* runs Gradle 9.4.1, and no JDK from Java 25 to 26 is installed' "$work/out" \
+            || fail "no warning named the missing JDK"
+          # the index drops the commits whose Gradle the plugin cannot run on before max-commits-per-run applies
+          printf '%s\n' "$old" "$floor" "$new" > "$work/listed"
+          : > "$work/calls"
+          env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" FAKE_DIR="$work" JAVA_HOME="$work/jdk25" \
+            CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+            CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew CODIQO_GRADLE_INIT="$work/init.gradle" \
+            CODIQO_COMMIT_WINDOW=P1Y CODIQO_IN_MAX_COMMITS=1 CODIQO_OUTPUT_FILE="$work/outputs" \
+            "$GITHUB_WORKSPACE/scripts/index-commits.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          grep -q -E -- '-Pcodiqo.missingAnalysesLimit=10000( |$)' "$work/calls" || fail "the index was capped before the old Gradle commits were dropped"
+          test "$(cat "$work/missing")" = "$floor" || fail "the capped list is not the first commit the plugin can run on"
+          grep -q "::warning::skipping 1 listed commit(s) that pin a Gradle release older than 9.1 (the oldest pins Gradle 8.14.1)" "$work/out" \
+            || fail "no warning named the dropped commits"
+          grep -qx 'skipped-count=1' "$work/outputs" || fail "the dropped commits were not counted"
+          # a build JDK older than codiqo's test agent is refused before anything is indexed
+          jdk 17
+          if env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" FAKE_DIR="$work" JAVA_HOME="$work/jdk17" JAVA_HOME_25_X64="$work/jdk25" \
+            CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+            CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew CODIQO_GRADLE_INIT="$work/init.gradle" \
+            CODIQO_COMMIT_WINDOW=P1Y "$GITHUB_WORKSPACE/scripts/index-commits.sh" > "$work/out" 2>&1; then
+            fail "a Java 17 build JDK was indexed"
+          fi
+          grep -q "the build JDK is Java 17, but codiqo's test agent runs in every test JVM" "$work/out" || fail "the Java 17 refusal did not say why"
+          # a Gradle on PATH is not filtered, so the server caps the list itself
+          mkdir -p "$work/bin" && cp gradlew "$work/bin/gradle"
+          : > "$work/calls"
+          env -i PATH="$work/bin:$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" FAKE_DIR="$work" JAVA_HOME="$work/jdk25" \
+            CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
+            CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=gradle CODIQO_GRADLE_INIT="$work/init.gradle" \
+            CODIQO_COMMIT_WINDOW=P1Y CODIQO_IN_MAX_COMMITS=1 \
+            "$GITHUB_WORKSPACE/scripts/index-commits.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          grep -q -- '-Pcodiqo.missingAnalysesLimit=1' "$work/calls" || fail "max-commits-per-run did not reach a Gradle on PATH"
+          # a Gradle on PATH has no known limit, so it moves only off a build JDK older than the plugin's Java,
+          # and daemon JVM criteria that ask for an older Java are left alone with a warning
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
+          choose() {
+            env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" JAVA_HOME="$work/jdk$1" JAVA_HOME_25_X64="$work/jdk25" CODIQO_BUILD_CMD="$2" bash -c \
+              '. "$1/scripts/lib.sh"; codiqo::choose_gradle_java probe; echo "${CODIQO_GRADLE_LAUNCH[*]}|$CODIQO_GRADLE_NOTE"' _ "$GITHUB_WORKSPACE"
+          }
+          git checkout -q "$new"
+          case "$(choose 21 gradle)" in "env JAVA_HOME=$work/jdk25 gradle|"*) ;; *) fail "a PATH gradle stayed on the build JDK 21" ;; esac
+          case "$(choose 25 gradle)" in "gradle|gradle runs on the build JDK 25.") ;; *) fail "a PATH gradle was moved off a build JDK the plugin runs on" ;; esac
+          # a project without gradle.properties still moves, with only the build JDK as a toolchain installation
+          mv gradle.properties "$work/gradle.properties"
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
+          env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" JAVA_HOME="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25" CODIQO_BUILD_CMD=./gradlew bash -c \
+            'set -euo pipefail; . "$1/scripts/lib.sh"; codiqo::choose_gradle_java probe; printf "%s\n" "${CODIQO_GRADLE_JAVA_ARGS[@]}"' _ "$GITHUB_WORKSPACE" > "$work/args" \
+            || fail "a project without gradle.properties stopped the Gradle JDK choice"
+          grep -qx -- "-Porg.gradle.java.installations.paths=$work/jdk21" "$work/args" || fail "the build JDK is not the only toolchain installation"
+          grep -qx -- "-Pcodiqo.action.buildJavaRelease=21" "$work/args" || fail "a project without a toolchain would not build on the build JDK"
+          mv "$work/gradle.properties" gradle.properties
+          echo 'toolchainVersion=21' > gradle/gradle-daemon-jvm.properties
+          case "$(choose 25 ./gradlew)" in "./gradlew|warn:probe asks for a Gradle daemon on Java 21"*) ;; *) fail "daemon criteria below the plugin's Java gave no warning" ;; esac
+          rm gradle/gradle-daemon-jvm.properties && git checkout -q "$criteria"
+          echo "ok: each Gradle wrapper starts on a JDK both its release and the plugin run on"
+
+      - name: Maven starts on a JDK the plugin runs on, and the build keeps its own
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
@@ -483,63 +639,35 @@ jobs:
             chmod +x "$work/jdk$1/bin/java"
           }
           jdk 17; jdk 21; jdk 25
-          repo="$work/repo"
-          mkdir -p "$repo/gradle/wrapper"
-          cd "$repo"
-          git -c init.defaultBranch=main init -q
-          # a wrapper that records the JDK it was started with and its arguments, one line per build
-          cat > gradlew <<'SH'
-          #!/usr/bin/env bash
-          echo "$JAVA_HOME|$*" >> "$FAKE_DIR/calls"
-          echo "BUILD SUCCESSFUL"
-          SH
-          chmod +x gradlew
-          wrapper() { echo "distributionUrl=https\://services.gradle.org/distributions/gradle-$1-bin.zip" > gradle/wrapper/gradle-wrapper.properties; }
-          commit() { git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "$1" && git rev-parse HEAD; }
-          wrapper 8.14.1
-          echo 'org.gradle.java.installations.paths=/opt/project-jdk' > gradle.properties
-          old=$(commit old)
-          wrapper 9.4.1
-          new=$(commit new)
-          wrapper 8.14.1
-          echo 'toolchainVersion=21' > gradle/gradle-daemon-jvm.properties
-          criteria=$(commit criteria)
-          printf '%s\n' "$old" "$new" "$criteria" > "$work/missing"
-          : > "$work/calls"
-          submit() {
-            env -i PATH="$PATH" HOME="$HOME" FAKE_DIR="$work" JAVA_HOME="$work/jdk25" "$@" \
-              CODIQO_MISSING_FILE="$work/missing" CODIQO_METADATA_FILE="$work/none" CODIQO_WORK_DIR="$work/w" \
-              CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew \
-              CODIQO_GRADLE_INIT="$work/init.gradle" CODIQO_GRADLE_TASKS=test CODIQO_IN_VERSION=1.0 CODIQO_IN_HOTSPOTS=false \
-              CODIQO_TEST_TIMEOUT_MINUTES=30 CODIQO_PER_TEST_TIMEOUT_MINUTES=15 CODIQO_BUILD_TIMEOUT_MINUTES=45 \
-              CODIQO_PER_COMMIT_TIMEOUT_SECONDS=600 CODIQO_PER_COMMIT_TIMEOUT_MINUTES=10 CODIQO_HEARTBEAT_INTERVAL=1 \
-              "$GITHUB_WORKSPACE/scripts/submit-analyses.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+          probe() {
+            local build_jdk="$1"
+            shift
+            : > "$work/env"
+            : > "$work/path"
+            env -i PATH="$PATH" HOME="$HOME" JAVA_HOME="$work/jdk$build_jdk" CODIQO_ENV_FILE="$work/env" CODIQO_PATH_FILE="$work/path" "$@" \
+              "$GITHUB_WORKSPACE/scripts/choose-maven-jdk.sh" > "$work/out" 2>&1
           }
-          build() { grep -e "-Pcodiqo.commitId=$1" "$work/calls"; }
-          fail() { echo "FAIL: $*"; cat "$work/calls" "$work/out"; exit 1; }
-          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_21_X64="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25"
-          # Gradle 8.14.1 starts on JDK 21 (not 17, below the plugin's floor), and finds JDK 25 and the project's own JDK
-          case "$(build "$old")" in
-            "$work/jdk21|"*"-Porg.gradle.java.installations.paths=$work/jdk25,/opt/project-jdk"*"-Pcodiqo.javaHome=$work/jdk25"*) ;;
-            *) fail "the 8.14.1 commit did not run Gradle on JDK 21 with JDK 25 as its toolchain" ;;
-          esac
-          case "$(build "$new")" in
-            "$work/jdk25|"*installations.paths*) fail "the 9.4.1 commit was given an installation path" ;;
-            "$work/jdk25|"*) ;;
-            *) fail "the 9.4.1 commit did not run Gradle on the build JDK" ;;
-          esac
-          case "$(build "$criteria")" in
-            "$work/jdk25|"*installations.paths*) fail "daemon JVM criteria were overridden" ;;
-            "$work/jdk25|"*) ;;
-            *) fail "daemon JVM criteria were overridden" ;;
-          esac
-          grep -q "Gradle 8.14.1 runs on Java 24 at most, so it runs on JDK 21" "$work/out" || fail "the JDK choice was not explained"
-          test "$(git rev-parse HEAD)" = "$criteria" || fail "the workspace was not restored"
-          # no JDK the release can run on: the build JDK is kept, with a warning that says what to install
-          printf '%s\n' "$old" > "$work/missing"
-          : > "$work/calls"
-          submit JAVA_HOME_17_X64="$work/jdk17" JAVA_HOME_25_X64="$work/jdk25"
-          case "$(build "$old")" in "$work/jdk25|"*) ;; *) fail "the build JDK was not kept when no older JDK fits" ;; esac
-          grep -q '::warning::commit .* pins Gradle 8.14.1, which runs on Java 24 at most.*no JDK from 21 to 24 is installed' "$work/out" \
-            || fail "no warning named the missing JDK"
-          echo "ok: each Gradle wrapper starts on a JDK its release supports"
+          fail() { echo "FAIL: $*"; cat "$work/out" "$work/env"; exit 1; }
+          probe 21 JAVA_HOME_25_X64="$work/jdk25" || fail "Maven could not move to JDK 25"
+          grep -qx "CODIQO_MAVEN_JAVA_HOME=$work/jdk25" "$work/env" || fail "Maven did not move to JDK 25"
+          grep -qx "CODIQO_BUILD_JAVA_HOME=$work/jdk21" "$work/env" || fail "the commits are not built on JDK 21"
+          if grep -q '^JAVA_HOME=' "$work/env" || test -s "$work/path"; then fail "JAVA_HOME or PATH was changed for the rest of the job"; fi
+          # lib.sh applies the choice in the action's own scripts, and only under Maven
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
+          applied() { env -i PATH="$PATH" JAVA_HOME="$work/jdk21" CODIQO_MAVEN_JAVA_HOME="$work/jdk25" "$@" bash -c '. "$1/scripts/lib.sh"; echo "$JAVA_HOME"' _ "$GITHUB_WORKSPACE"; }
+          test "$(applied)" = "$work/jdk25" || fail "the action's scripts do not run Maven on JDK 25"
+          test "$(applied CODIQO_BUILD_TOOL=gradle)" = "$work/jdk21" || fail "Maven's JDK leaked into a Gradle run"
+          # the language server's JDK serves too, and java-home keeps naming the build's JDK
+          probe 21 CODIQO_IN_JDTLS_JAVA_HOME="$work/jdk25" CODIQO_IN_JAVA_HOME=/opt/build-jdk || fail "the language server's JDK was not used"
+          grep -qx "CODIQO_MAVEN_JAVA_HOME=$work/jdk25" "$work/env" || fail "Maven did not move to the language server's JDK"
+          grep -qx "CODIQO_BUILD_JAVA_HOME=" "$work/env" || fail "java-home was overridden"
+          # a build JDK the plugin runs on needs no move, and clears an earlier run's choice in the same job
+          probe 25 JAVA_HOME_21_X64="$work/jdk21" CODIQO_MAVEN_JAVA_HOME="$work/jdk21" CODIQO_BUILD_JAVA_HOME="$work/jdk21" || fail "a JDK 25 build was refused"
+          grep -qx "CODIQO_MAVEN_JAVA_HOME=" "$work/env" || fail "an earlier run's Maven JDK was kept"
+          grep -qx "CODIQO_BUILD_JAVA_HOME=" "$work/env" || fail "an earlier run's build JDK was kept"
+          if probe 21 JAVA_HOME_21_X64="$work/jdk21"; then fail "Maven started with no JDK the plugin runs on"; fi
+          grep -q "codiqo-maven-plugin runs on Java 25 or newer, but Maven would run on Java 21" "$work/out" || fail "the refusal did not say why"
+          # a build JDK older than codiqo's Maven extensions is refused before any commit is built on it
+          if probe 17 JAVA_HOME_25_X64="$work/jdk25"; then fail "the commits were left to build on Java 17"; fi
+          grep -q "every commit would be built on Java 17" "$work/out" || fail "the Java 17 refusal did not say why"
+          echo "ok: Maven starts on Java 25 and the commits keep the build's JDK"
