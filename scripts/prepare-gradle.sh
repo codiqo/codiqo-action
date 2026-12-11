@@ -67,6 +67,36 @@ if [ "${CODIQO_IN_IGNORE_COVERAGE:-false}" = "true" ]; then
     codiqo::log "ignore-coverage is set: leaving jacoco out of the init script."
 fi
 
+#
+# A project that declares no toolchain compiles and tests on the JDK Gradle runs on. When Gradle moves up from an older
+# build JDK (codiqo::choose_gradle_java: the codiqo Gradle plugin needs Java 25), the build JDK's release arrives as a
+# project property and becomes the toolchain of every Java project that has none, read after the project's own build
+# script, so a toolchain it declares is left alone, and source compatibility or a release option keep applying on top
+# of it. Without it, a project built on Java 21 would compile on Java 25, where an older Lombok, Mockito or Byte Buddy
+# fails, and the broken build would be scored as its author's. A build script that sets its source compatibility from
+# the JVM running Gradle (JavaVersion.current()) then asks the older toolchain for a newer release, which fails; an
+# Android module, which does not apply the java plugin, keeps building on the JDK Gradle runs on.
+#
+toolchain_block="
+allprojects { project ->
+    project.pluginManager.withPlugin('java') {
+        def release = project.findProperty('${CODIQO_GRADLE_TOOLCHAIN_PROPERTY}')
+        if (release) {
+            def pin = {
+                def toolchain = project.extensions.getByType(JavaPluginExtension).toolchain
+                if (!toolchain.languageVersion.isPresent()) {
+                    toolchain.languageVersion = JavaLanguageVersion.of(release as int)
+                }
+            }
+            if (project.state.executed) {
+                pin()
+            } else {
+                project.afterEvaluate { pin() }
+            }
+        }
+    }
+}"
+
 mkdir -p "$CODIQO_WORK_DIR"
 cat > "$init_script" <<EOF
 initscript {
@@ -85,6 +115,7 @@ rootProject {
     apply plugin: io.codiqo.gradle.CodiqoGradlePlugin
 }
 ${jacoco_block}
+${toolchain_block}
 EOF
 
 codiqo::export CODIQO_GRADLE_INIT "$init_script"

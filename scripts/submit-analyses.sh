@@ -114,7 +114,21 @@ add_setting hotspots "${hotspots}"
 add_setting hotspotsCommitId "${hotspots_commit}"
 add_setting dumpAnalysis "${CODIQO_IN_DUMP_ANALYSIS:-true}"
 add_setting outputDirectory "${CODIQO_IN_ANALYSIS_OUTPUT_DIRECTORY:-}"
-add_setting javaHome "${CODIQO_IN_JAVA_HOME:-}"
+#
+# On Maven, java-home, or else the JDK choose-maven-jdk.sh moved Maven off, is the JDK each commit's fork builds on.
+# On Gradle it runs only the analysis worker, codiqo's own code, so it must be one the plugin runs on.
+#
+if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
+    if [ -n "${CODIQO_IN_JAVA_HOME:-}" ]; then
+        java_home_major="$(codiqo::java_major "$CODIQO_IN_JAVA_HOME")"
+        if [ -n "$java_home_major" ] && [ "$java_home_major" -lt "$CODIQO_PLUGIN_MIN_JAVA" ]; then
+            codiqo::die "java-home is Java $java_home_major ($CODIQO_IN_JAVA_HOME), but under build-tool: gradle it runs the analysis, which needs Java $CODIQO_PLUGIN_MIN_JAVA or newer. The project's toolchains still compile and test on the Java they ask for; leave java-home empty or name a Java $CODIQO_PLUGIN_MIN_JAVA JDK."
+        fi
+    fi
+    add_setting javaHome "${CODIQO_IN_JAVA_HOME:-}"
+else
+    add_setting javaHome "${CODIQO_IN_JAVA_HOME:-${CODIQO_BUILD_JAVA_HOME:-}}"
+fi
 add_setting jdtlsJavaHome "${CODIQO_IN_JDTLS_JAVA_HOME:-}"
 add_setting jdtlsVersion "${CODIQO_IN_JDTLS_VERSION:-}"
 add_setting jdtlsUseSnapshot "${CODIQO_IN_JDTLS_USE_SNAPSHOT:-false}"
@@ -196,6 +210,7 @@ fi
 
 analysed=0
 failed=0
+skipped=0
 loop_start=$(date +%s)
 index=0
 attempt=1
@@ -438,6 +453,17 @@ for commit in "${commits[@]}"; do
             # start it (see codiqo::choose_gradle_java).
             #
             codiqo::choose_gradle_java "commit $commit"
+            if [ -n "$CODIQO_GRADLE_UNSUPPORTED" ]; then
+                #
+                # Its build cannot start the codiqo Gradle plugin, so no analysis of it can run, and no
+                # exclusion can be recorded for it either: the server keeps listing it, and every run
+                # skips it again at the cost of this checkout. Neither a failure nor a halt: the commits
+                # after the project's move to Gradle 9.1 still build.
+                #
+                skipped=$((skipped + 1))
+                codiqo::warn "skipping commit $commit: $CODIQO_GRADLE_UNSUPPORTED. It stays unanalysed."
+                break
+            fi
             codiqo::print_gradle_note
 
             cmd=("${CODIQO_GRADLE_LAUNCH[@]}" --console=plain --init-script "$CODIQO_GRADLE_INIT")
@@ -543,7 +569,11 @@ done
 
 codiqo::output "analysed-count" "$analysed"
 codiqo::output "failed-count" "$failed"
-codiqo::log "submitted $analysed of $total analyses in $(($(date +%s) - loop_start))s ($failed failed)."
+if [ "$skipped" -gt 0 ]; then
+    codiqo::log "submitted $analysed of $total analyses in $(($(date +%s) - loop_start))s ($failed failed, $skipped skipped for a Gradle release older than 9.1)."
+else
+    codiqo::log "submitted $analysed of $total analyses in $(($(date +%s) - loop_start))s ($failed failed)."
+fi
 
 #
 # With stop-on-first-failure off the loop keeps going, but the step still has to report the truth.

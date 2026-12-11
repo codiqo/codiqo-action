@@ -24,6 +24,17 @@ if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
     CODIQO_GRADLE_LAUNCH=()
     CODIQO_GRADLE_JAVA_ARGS=()
     codiqo::choose_gradle_java "the checked-out commit"
+    if [ -n "$CODIQO_GRADLE_UNSUPPORTED" ]; then
+        codiqo::die "$CODIQO_GRADLE_UNSUPPORTED, so the commits cannot be indexed. Upgrade the project's Gradle wrapper to 9.1 or newer."
+    fi
+    #
+    # codiqo's test agent runs in every test JVM and is compiled for Java 21, so a project whose code builds on an
+    # older JDK would fail every test run, which would be scored as the commit's.
+    #
+    build_major=$(codiqo::java_major "$(codiqo::build_java_home)")
+    if [ -n "$build_major" ] && [ "$build_major" -lt "$CODIQO_BUILD_MIN_JAVA" ]; then
+        codiqo::die "the build JDK is Java $build_major, but codiqo's test agent runs in every test JVM and needs Java $CODIQO_BUILD_MIN_JAVA or newer. Set java-version (on GitLab, the job image's JDK) to $CODIQO_BUILD_MIN_JAVA or newer."
+    fi
     codiqo::print_gradle_note
     cmd=("${CODIQO_GRADLE_LAUNCH[@]}" --console=plain --init-script "$CODIQO_GRADLE_INIT")
     cmd+=(${CODIQO_GRADLE_JAVA_ARGS[@]+"${CODIQO_GRADLE_JAVA_ARGS[@]}"})
@@ -49,7 +60,16 @@ if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
     if [ -n "${CODIQO_IN_INCLUDE_BRANCHES:-}" ]; then cmd+=("-Pcodiqo.includeBranches=${CODIQO_IN_INCLUDE_BRANCHES}"); fi
     if [ -n "${CODIQO_IN_EXCLUDE_AUTHOR_EMAILS:-}" ]; then cmd+=("-Pcodiqo.excludeAuthorEmails=${CODIQO_IN_EXCLUDE_AUTHOR_EMAILS}"); fi
     if [ -n "${CODIQO_IN_INCLUDE_AUTHOR_EMAILS:-}" ]; then cmd+=("-Pcodiqo.includeAuthorEmails=${CODIQO_IN_INCLUDE_AUTHOR_EMAILS}"); fi
-    if [ -n "${CODIQO_IN_MAX_COMMITS:-}" ]; then cmd+=("-Pcodiqo.missingAnalysesLimit=${CODIQO_IN_MAX_COMMITS}"); fi
+    #
+    # Through ./gradlew, the commits whose Gradle the plugin cannot run on are dropped below before
+    # max-commits-per-run applies, so the server lists every missing commit of the window
+    # (CODIQO_GRADLE_LISTING_LIMIT) rather than the capped few, which could all be such commits.
+    #
+    if [ "$CODIQO_BUILD_CMD" = "./gradlew" ]; then
+        cmd+=("-Pcodiqo.missingAnalysesLimit=${CODIQO_GRADLE_LISTING_LIMIT}")
+    elif [ -n "${CODIQO_IN_MAX_COMMITS:-}" ]; then
+        cmd+=("-Pcodiqo.missingAnalysesLimit=${CODIQO_IN_MAX_COMMITS}")
+    fi
     if [ -n "${CODIQO_IN_INDEX_REF:-}" ]; then cmd+=("-Pcodiqo.indexRef=${CODIQO_IN_INDEX_REF}"); fi
     if [ -n "${CODIQO_IN_API_CONNECT_TIMEOUT:-}" ]; then cmd+=("-Pcodiqo.connectTimeoutSeconds=${CODIQO_IN_API_CONNECT_TIMEOUT}"); fi
     if [ -n "${CODIQO_IN_API_READ_TIMEOUT:-}" ]; then cmd+=("-Pcodiqo.readTimeoutSeconds=${CODIQO_IN_API_READ_TIMEOUT}"); fi
@@ -110,12 +130,82 @@ if ! reason=$(codiqo::assert_build_success "$CODIQO_LOGS_DIR/codiqo-index.log" "
     exit 1
 fi
 
+#
+# A commit that pins a Gradle release older than 9.1 cannot start the codiqo Gradle plugin, and no exclusion
+# can be recorded for it, so the server lists it on every run, oldest first. Dropping such commits before
+# max-commits-per-run is applied keeps them from filling the capped list, which would leave every later
+# commit unanalysed. The submit loop checks each checkout again (codiqo::choose_gradle_java).
+#
+dropped=0
+if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ] && [ "$CODIQO_BUILD_CMD" = "./gradlew" ] && [ -f "$CODIQO_MISSING_FILE" ]; then
+    kept=()
+    oldest_gradle=""
+    props="$CODIQO_WORK_DIR/listed-wrapper.properties"
+    shas="$CODIQO_WORK_DIR/listed-shas"
+    blobs="$CODIQO_WORK_DIR/listed-wrapper-blobs"
+    mkdir -p "$CODIQO_WORK_DIR"
+    #
+    # Each listed commit's wrapper file is looked up in one git call, and each distinct file read once: such
+    # commits are listed again on every run, and a backlog of thousands shares a handful of wrapper files. A
+    # commit without the file prints "<name> missing" in place of a blob id and is kept.
+    #
+    sed -e 's/[[:space:]]//g' -e '/^$/d' "$CODIQO_MISSING_FILE" > "$shas"
+    prefix=$(git rev-parse --show-prefix)
+    sed "s|\$|:${prefix}gradle/wrapper/gradle-wrapper.properties|" "$shas" | git cat-file --batch-check='%(objectname)' > "$blobs"
+    known=" "
+    while read -r sha blob _; do
+        highest=""
+        wrapper=""
+        case "$blob" in
+            '' | *[!0-9a-f]*) ;;
+            *)
+                case "$known" in
+                    *" $blob="*)
+                        entry="${known#* $blob=}"
+                        entry="${entry%% *}"
+                        ;;
+                    *)
+                        git cat-file blob "$blob" > "$props"
+                        wrapper=$(codiqo::gradle_wrapper_version "$props")
+                        if [ -n "$wrapper" ]; then
+                            highest=$(codiqo::gradle_max_java "$wrapper")
+                        fi
+                        entry="${highest:--}/${wrapper:--}"
+                        known="$known$blob=$entry "
+                        ;;
+                esac
+                highest="${entry%%/*}"
+                wrapper="${entry#*/}"
+                ;;
+        esac
+        if [ "$highest" != "-" ] && [ -n "$highest" ] && [ "$highest" -lt "$CODIQO_PLUGIN_MIN_JAVA" ]; then
+            dropped=$((dropped + 1))
+            oldest_gradle="${oldest_gradle:-$wrapper}"
+            continue
+        fi
+        kept+=("$sha")
+        if [ -n "${CODIQO_IN_MAX_COMMITS:-}" ] && [ "${#kept[@]}" -ge "$CODIQO_IN_MAX_COMMITS" ]; then
+            break
+        fi
+    done < <(paste -d ' ' "$shas" "$blobs")
+    rm -f "$props" "$shas" "$blobs"
+    if [ "${#kept[@]}" -gt 0 ]; then
+        printf '%s\n' "${kept[@]}" > "$CODIQO_MISSING_FILE"
+    else
+        : > "$CODIQO_MISSING_FILE"
+    fi
+    if [ "$dropped" -gt 0 ]; then
+        codiqo::warn "skipping $dropped listed commit(s) that pin a Gradle release older than 9.1 (the oldest pins Gradle $oldest_gradle): the codiqo Gradle plugin needs Java $CODIQO_PLUGIN_MIN_JAVA, which no such release runs on. They stay unanalysed."
+    fi
+fi
+
 missing_count=0
 if [ -f "$CODIQO_MISSING_FILE" ]; then
     missing_count=$(sed 's/[[:space:]]//g' "$CODIQO_MISSING_FILE" | grep -c -v '^$' || true)
 fi
 
 codiqo::output "missing-count" "$missing_count"
+codiqo::output "skipped-count" "$dropped"
 codiqo::output "missing-file" "$CODIQO_MISSING_FILE"
 
 #
@@ -130,7 +220,9 @@ if [ -f "$CODIQO_METADATA_FILE" ]; then
 fi
 codiqo::output "resolved-jdtls-version" "$resolved_jdtls_version"
 
-if [ "$missing_count" -eq 0 ]; then
+if [ "$missing_count" -eq 0 ] && [ "$dropped" -gt 0 ]; then
+    codiqo::log "no commits require analysis that the codiqo Gradle plugin can run on: every listed commit pins a Gradle release older than 9.1."
+elif [ "$missing_count" -eq 0 ]; then
     codiqo::log "no commits require analysis."
     #
     # A zero here is normal on a quiet repository, but it is also what an incomplete clone

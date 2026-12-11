@@ -137,6 +137,7 @@ codiqo::finish() {
     CODIQO_SUMMARY_MISSING="$(codiqo::step_output missing-count)" \
         CODIQO_SUMMARY_ANALYSED="$(codiqo::step_output analysed-count)" \
         CODIQO_SUMMARY_FAILED="$(codiqo::step_output failed-count)" \
+        CODIQO_SUMMARY_SKIPPED="$(codiqo::step_output skipped-count)" \
         CODIQO_SUMMARY_ABORT="$(codiqo::step_output abort-reason)" \
         CODIQO_IN_LOG_ARTIFACT_NAME="${CODIQO_IN_LOG_ARTIFACT_NAME:-job artifacts}" \
         "$here/summary.sh"
@@ -233,6 +234,14 @@ fi
 java -version 2>&1 | head -n 1
 
 build_tool="${CODIQO_BUILD_TOOL:-maven}"
+#
+# Before anything runs a plugin: indexing already does, and codiqo's plugins and the language server need
+# Java 25, which an image chosen for an older build JDK does not hold.
+#
+codiqo::step "Set up the JDK codiqo runs on" setup-jdk.sh
+if [ "$build_tool" != "gradle" ]; then
+    codiqo::step "Start Maven on a JDK codiqo runs on" choose-maven-jdk.sh
+fi
 if [ "$build_tool" != "gradle" ] && [ -n "${CODIQO_IN_MAVEN_VERSION:-}" ]; then
     codiqo::step "Set up Maven ${CODIQO_IN_MAVEN_VERSION}" setup-maven.sh
 fi
@@ -250,7 +259,6 @@ codiqo::step "Index commits" index-commits.sh
 missing_count="$(codiqo::step_output missing-count)"
 
 if [ "${missing_count:-0}" != "0" ]; then
-    codiqo::step "Set up the language server's JDK" setup-jdk.sh
     if [ "${CODIQO_IN_TIME_MACHINE:-true}" = "true" ] && [ "$build_tool" != "gradle" ]; then
         codiqo::step "Prepare the time-machine host extension" prepare-time-machine.sh
     fi
