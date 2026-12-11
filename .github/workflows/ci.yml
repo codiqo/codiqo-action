@@ -606,6 +606,7 @@ jobs:
           grep -q -- '-Pcodiqo.missingAnalysesLimit=1' "$work/calls" || fail "max-commits-per-run did not reach a Gradle on PATH"
           # a Gradle on PATH has no known limit, so it moves only off a build JDK older than the plugin's Java,
           # and daemon JVM criteria that ask for an older Java are left alone with a warning
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
           choose() {
             env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" JAVA_HOME="$work/jdk$1" JAVA_HOME_25_X64="$work/jdk25" CODIQO_BUILD_CMD="$2" bash -c \
               '. "$1/scripts/lib.sh"; codiqo::choose_gradle_java probe; echo "${CODIQO_GRADLE_LAUNCH[*]}|$CODIQO_GRADLE_NOTE"' _ "$GITHUB_WORKSPACE"
@@ -615,6 +616,7 @@ jobs:
           case "$(choose 25 gradle)" in "gradle|gradle runs on the build JDK 25.") ;; *) fail "a PATH gradle was moved off a build JDK the plugin runs on" ;; esac
           # a project without gradle.properties still moves, with only the build JDK as a toolchain installation
           mv gradle.properties "$work/gradle.properties"
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
           env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="$work/empty-gradle-home" JAVA_HOME="$work/jdk21" JAVA_HOME_25_X64="$work/jdk25" CODIQO_BUILD_CMD=./gradlew bash -c \
             'set -euo pipefail; . "$1/scripts/lib.sh"; codiqo::choose_gradle_java probe; printf "%s\n" "${CODIQO_GRADLE_JAVA_ARGS[@]}"' _ "$GITHUB_WORKSPACE" > "$work/args" \
             || fail "a project without gradle.properties stopped the Gradle JDK choice"
@@ -651,6 +653,7 @@ jobs:
           grep -qx "CODIQO_BUILD_JAVA_HOME=$work/jdk21" "$work/env" || fail "the commits are not built on JDK 21"
           if grep -q '^JAVA_HOME=' "$work/env" || test -s "$work/path"; then fail "JAVA_HOME or PATH was changed for the rest of the job"; fi
           # lib.sh applies the choice in the action's own scripts, and only under Maven
+          # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
           applied() { env -i PATH="$PATH" JAVA_HOME="$work/jdk21" CODIQO_MAVEN_JAVA_HOME="$work/jdk25" "$@" bash -c '. "$1/scripts/lib.sh"; echo "$JAVA_HOME"' _ "$GITHUB_WORKSPACE"; }
           test "$(applied)" = "$work/jdk25" || fail "the action's scripts do not run Maven on JDK 25"
           test "$(applied CODIQO_BUILD_TOOL=gradle)" = "$work/jdk21" || fail "Maven's JDK leaked into a Gradle run"
