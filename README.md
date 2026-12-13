@@ -75,16 +75,16 @@ built a Java model (see Troubleshooting).
   and skips any commit whose parent is missing locally, so a shallow clone yields a run that
   succeeds having analysed nothing. The action refuses to start on a shallow or partially-cloned
   repository; set `require-full-history: false` if you accept that consequence.
-- **A JDK that can build your project, Java 21 or newer.** The plugin declares
-  `requiredJavaVersion` 21, so Maven refuses to run it on anything older. Set `java-version`
-  accordingly, or `''` to manage the JDK yourself. Under `build-tool: gradle` the same JDK runs
-  every analysed commit's own wrapper unless that commit's Gradle release is too old for it; see
-  the Gradle section.
-- **Java 25 for the language server.** From jdt.ls 1.62.0, the plugin's default, the Eclipse JDT
-  language server needs Java 25 or newer. The action installs it beside your build's JDK
-  (`jdtls-java-version`, default `25`) and gives it to the language server alone, so your project keeps
-  building on its own JDK, `java-version` on GitHub or the job image's on GitLab; `jdtls-java-home` names
-  one the runner already has.
+- **A JDK that can build your project, Java 21 or newer.** codiqo's test agent and Maven extensions
+  run inside each commit's build, so it cannot be older. Set `java-version` accordingly, or `''` to
+  manage the JDK yourself. Under `build-tool: gradle` the same JDK runs every analysed commit's own
+  wrapper when it is Java 25 or newer and that commit's Gradle supports it; see the Gradle section.
+- **Java 25 for codiqo.** Both plugins, the analysis and the Eclipse JDT language server (jdt.ls
+  1.62.0 and later, the plugin's default) need Java 25 or newer. The action installs it beside your
+  build's JDK (`jdtls-java-version`, default `25`). When your build's JDK is older, Maven and Gradle
+  start on that Java 25 JDK, and your project keeps building on its own JDK, `java-version` on GitHub
+  or the job image's on GitLab: Maven forks each commit's build on it, and Gradle finds it as a
+  toolchain installation. `jdtls-java-home` names one the runner already has.
 - **Time.** Each commit runs a full `clean verify`. Give the job a generous `timeout-minutes`, cap
   the first run with `max-commits-per-run`, and consider `ignore-coverage: true` while trialling
   (under Gradle, pair it with `gradle-tasks: ''` — see the Gradle section).
@@ -130,7 +130,7 @@ include:
   - remote: https://raw.githubusercontent.com/codiqo/codiqo-action/main/gitlab/codiqo.yml
     inputs:
       action-ref: main            # the ref in the URL above; the job downloads the scripts at this ref
-      image: eclipse-temurin:25-jdk   # a JDK that builds your project, 25 or newer
+      image: eclipse-temurin:25-jdk   # a JDK that builds your project, 21 or newer
       # any input of the action, for example:
       # maven-parallelism: 1C
 ```
@@ -183,15 +183,23 @@ action before the steps that modify the checkout, and do not run other steps con
 does not skip them the way it does on Maven; it only drops jacoco and the coverage analysis. To skip
 tests under Gradle, set `gradle-tasks` to something cheaper (`classes`) or to `''`.
 
-**An old wrapper runs on an older JDK.** Each commit runs its own `./gradlew`, and a Gradle release
-refuses a JDK newer than it knows about: Gradle 8.14.1 fails on JDK 25 with "Unsupported class file
-major version 69". When the build JDK is too new for a commit's Gradle, that Gradle runs on the newest
-installed JDK it supports, from Java 21 up, found through the `JAVA_HOME_<version>_<arch>` variables
-that GitHub's runner images and `actions/setup-java` set. The build JDK stays a toolchain
-installation and the analysis JDK, so the code still compiles, tests and is analysed on it. GitHub's
-Ubuntu images ship JDK 21; on another runner, install one beside your build JDK, or the run warns
-and builds those commits on the build JDK. A project with daemon JVM criteria
-(`gradle/gradle-daemon-jvm.properties`) keeps choosing Gradle's JDK itself.
+**Gradle 9.1 or newer.** Each commit runs its own `./gradlew`, whose daemon loads the codiqo Gradle
+plugin, which needs Java 25, and a Gradle release refuses a JDK newer than it knows about: Gradle
+8.14.1 fails on JDK 25 with "Unsupported class file major version 69". Gradle 9.1 is the first release
+that runs on Java 25, so a commit that pins an older Gradle cannot be analysed: the action skips it
+with a warning, neither failing the run nor halting the project, and it stays unanalysed. A repository
+whose current commit pins such a Gradle cannot be indexed, and the run fails with that reason. When
+the build JDK is outside what a commit's Gradle and the plugin both run on (older than Java 25, or
+newer than that Gradle supports), that Gradle runs on the newest installed JDK in that range, found
+through the `JAVA_HOME_<version>_<arch>` variables that GitHub's runner images and
+`actions/setup-java` set, or the language server's JDK. The build JDK stays a toolchain installation,
+so the code still compiles and tests on the JDK its toolchain asks for, and stays the analysis JDK
+when it is Java 25 or newer. When Gradle moves up to Java 25, a project that declares no toolchain is
+given the build JDK's release as its toolchain, so it still compiles and tests on the build JDK rather
+than on the one Gradle runs on; a build script that sets its source compatibility from the JVM running
+Gradle (`JavaVersion.current()`) needs a toolchain of its own, and an Android module builds on Java 25.
+A project with daemon JVM criteria (`gradle/gradle-daemon-jvm.properties`)
+keeps choosing Gradle's JDK itself.
 
 **A few inputs are Maven-only.** There is no time machine (`time-machine` is ignored), so a historical
 commit resolves today's snapshot dependencies rather than the ones current at the time. The inputs about
@@ -269,10 +277,10 @@ every commit is excluded. There are no other review switches. It works with Mave
 | Input | Default | Description |
 | --- | --- | --- |
 | `codiqo-version` | `1.0-SNAPSHOT` | Plugin version. Codiqo is pre-1.0, so a snapshot repository is added automatically. |
-| `java-version` | `21` | JDK to install, 21 or newer — the plugin's floor, not the newest release. `''` skips JDK setup entirely. Under `build-tool: gradle` this JDK also runs each analysed commit's own wrapper, except one whose Gradle release predates it, which runs on an older installed JDK (see the Gradle section). |
+| `java-version` | `21` | The build's JDK to install, 21 or newer — the floor for a commit's build, not the newest release. `''` skips JDK setup entirely. codiqo runs on Java 25: when this JDK is older, Maven and Gradle start on the language server's JDK and this one stays the build's. Under `build-tool: gradle` this JDK otherwise runs each analysed commit's own wrapper, except one whose Gradle release predates it (see the Gradle section). |
 | `java-distribution` | `temurin` | Passed to `actions/setup-java`. |
-| `java-home` | `''` | Explicit JDK for the per-commit build, and for the language server when neither `jdtls-java-home` nor `jdtls-java-version` gives it one. |
-| `jdtls-java-version` | `25` | Java release the Eclipse JDT language server runs on, beside the JDK that builds the project: from jdt.ls 1.62.0, the plugin's default, the server needs Java 25 or newer. On GitHub it is installed with `actions/setup-java`, or taken from `java-version` when the two are equal; on GitLab the image's JDK serves when it is this release or newer, and otherwise Temurin's latest build is downloaded, SHA-256 checked and cached. Either way the plugin gets that JDK's home as `codiqo.jdtlsJavaHome`. `''` runs the server on the build's JDK, which must then be 25 or newer. |
+| `java-home` | `''` | Explicit JDK for the per-commit build, and for the language server when neither `jdtls-java-home` nor `jdtls-java-version` gives it one. Under `build-tool: gradle` it runs only the analysis, so it must be Java 25 or newer. |
+| `jdtls-java-version` | `25` | Java release the Eclipse JDT language server runs on, beside the JDK that builds the project: from jdt.ls 1.62.0, the plugin's default, the server needs Java 25 or newer. When the build's JDK (`java-version`, or the job image's on GitLab) is older than 25, Maven and Gradle start on it too. On GitHub it is installed with `actions/setup-java`, or taken from `java-version` when the two are equal; on GitLab the image's JDK serves when it is this release or newer, and otherwise Temurin's latest build is downloaded, SHA-256 checked and cached. Either way the plugin gets that JDK's home as `codiqo.jdtlsJavaHome`. `''` runs the server on the build's JDK, which must then be 25 or newer. |
 | `jdtls-java-home` | `''` | Explicit JDK for the language server alone, Java 25 or newer; takes precedence over `jdtls-java-version`. |
 | `build-tool` | `maven` | `maven` or `gradle`. See the Gradle section — that path is not at full parity. |
 | `gradle-command` | `auto` | `auto` prefers `./gradlew`, else `gradle`. Gradle only. |
@@ -281,7 +289,7 @@ every commit is excluded. There are no other review switches. It works with Mave
 | `gradle-args` | `''` | Extra Gradle arguments, one per line. The counterpart of `maven-args`, which is never passed to Gradle. Gradle only. |
 | `analysis-max-heap` | `''` (plugin default `8g`) | Heap for the forked analysis JVM. The project's `org.gradle.jvmargs` does not size it. Gradle only. |
 | `maven-command` | `auto` | `auto` prefers `./mvnw`, else `mvn`. |
-| `maven-version` | `3.9.16` | Apache Maven installed from Maven Central (SHA-512 checked) and put first on PATH, so every run builds with the same Maven. The forked build inherits it unless `maven-home` is set. A project's `./mvnw` still wins under `maven-command: auto`. `''` uses the runner's Maven. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes. |
+| `maven-version` | `3.10.3` | Apache Maven installed from Maven Central (SHA-512 checked) and put first on PATH, so every run builds with the same Maven. The forked build inherits it unless `maven-home` is set. A project's `./mvnw` still wins under `maven-command: auto`. `''` uses the runner's Maven. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes. |
 | `maven-home` | `''` | Maven home for the forked build. Maven only. |
 | `jdtls-version` | `''` | Language server version override. |
 | `jdtls-use-snapshot` | `false` | Resolve the language server from Eclipse's snapshot channel; `jdtls-version` is then ignored. |

@@ -16,7 +16,7 @@ spec:
       description: "Pipeline stage the codiqo-analyze job runs in."
       default: "test"
     image:
-      description: "Job image. It needs a JDK and bash; git, python3, curl, tar and gzip are installed when missing and the job runs as root, and Node.js for the review when it has no npm. Choose the JDK the project builds with: every analysed commit is built with it. The language server, which needs Java 25 or newer, runs on that JDK when it is jdtls-java-version or newer, and otherwise on a Temurin build the job downloads beside it."
+      description: "Job image. It needs a JDK and bash; git, python3, curl, tar and gzip are installed when missing and the job runs as root, and Node.js for the review when it has no npm. Choose the JDK the project builds with: every analysed commit is built with it (Java 21 or newer). codiqo itself, its plugins and the language server, needs Java 25 or newer, and runs on that JDK when it is jdtls-java-version or newer, and otherwise on a Temurin build the job downloads beside it."
       default: "eclipse-temurin:25-jdk"
     job-timeout:
       description: "GitLab timeout of the whole job, which works through every pending commit in turn. It can exceed the project timeout but not the runner's."
@@ -43,10 +43,10 @@ spec:
       description: "Version of io.codiqo:codiqo-maven-plugin to run. Codiqo is pre-1.0, so this defaults to a snapshot and the action adds a snapshot repository for it automatically (see manage-plugin-repository)."
       default: "1.0-SNAPSHOT"
     java-home:
-      description: "Explicit JDK home for the per-commit build (-Dcodiqo.javaHome), and for the language server when neither jdtls-java-home nor jdtls-java-version gives it one. Left empty they inherit JAVA_HOME and the java on PATH."
+      description: "Explicit JDK home for the per-commit build (-Dcodiqo.javaHome), and for the language server when neither jdtls-java-home nor jdtls-java-version gives it one. Left empty they inherit JAVA_HOME and the java on PATH. Under build-tool: gradle it runs only the analysis, so it must be Java 25 or newer."
       default: ""
     jdtls-java-version:
-      description: "Java release the Eclipse JDT language server runs on, beside the JDK that builds the project and without becoming the default JDK: from jdt.ls 1.62.0, the plugin's default, the server needs Java 25 or newer, while the project keeps building on its own JDK. On GitHub it is installed with actions/setup-java, or taken from java-version when the two are equal; on GitLab the image's JDK serves when it is this release or newer, and otherwise Temurin's latest build of it is downloaded (SHA-256 checked) and cached. Either way the plugin gets that JDK's home as -Dcodiqo.jdtlsJavaHome. Ignored when jdtls-java-home is set; an empty string runs the server on the build's JDK, which must then be Java 25 or newer."
+      description: "Java release the Eclipse JDT language server runs on, beside the JDK that builds the project and without becoming the default JDK: from jdt.ls 1.62.0, the plugin's default, the server needs Java 25 or newer, while the project keeps building on its own JDK. When the build's JDK (java-version, or the job image's on GitLab) is older than Java 25, Maven and Gradle start on this JDK too, since codiqo's plugins need Java 25. On GitHub it is installed with actions/setup-java, or taken from java-version when the two are equal; on GitLab the image's JDK serves when it is this release or newer, and otherwise Temurin's latest build of it is downloaded (SHA-256 checked) and cached. Either way the plugin gets that JDK's home as -Dcodiqo.jdtlsJavaHome. Ignored when jdtls-java-home is set; an empty string runs the server on the build's JDK, which must then be Java 25 or newer."
       default: "25"
     jdtls-java-home:
       description: "Explicit JDK home for the Eclipse JDT language server alone (-Dcodiqo.jdtlsJavaHome), Java 25 or newer for jdt.ls 1.62.0 and later; it takes precedence over jdtls-java-version."
@@ -74,7 +74,7 @@ spec:
       default: "auto"
     maven-version:
       description: "Apache Maven release to install from Maven Central and put first on PATH, so a commit is built by the same Maven on every run rather than whatever the runner image ships. The forked per-commit build inherits it unless maven-home names another. A project's ./mvnw still takes precedence under maven-command: auto. Set to an empty string to use the Maven already on PATH. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes."
-      default: "3.9.16"
+      default: "3.10.3"
     maven-home:
       description: "Maven home for the forked per-commit build (-Dcodiqo.mavenHome). Maven only."
       default: ""

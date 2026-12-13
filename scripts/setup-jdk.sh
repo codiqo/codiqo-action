@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# Give the Eclipse JDT language server a JDK of its own, beside the one that builds the project.
+# Give the Eclipse JDT language server a JDK of its own, beside the one that builds the project. It is also the JDK
+# codiqo's plugins run on when the build's is older than Java 25 (choose-maven-jdk.sh, codiqo::choose_gradle_java),
+# so it runs before the first step that starts a plugin.
 #
 # On GitHub the action installs jdtls-java-version with actions/setup-java and never calls this. A GitLab job runs
 # in whatever image the template names, and an image chosen for a project that builds only on an older JDK holds

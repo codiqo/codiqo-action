@@ -38,8 +38,9 @@ GITLAB_INPUTS = [
   ['image', 'eclipse-temurin:25-jdk',
    'Job image. It needs a JDK and bash; git, python3, curl, tar and gzip are installed when missing and the job ' \
    'runs as root, and Node.js for the review when it has no npm. Choose the JDK the project builds with: every ' \
-   'analysed commit is built with it. The language server, which needs Java 25 or newer, runs on that JDK when it ' \
-   'is jdtls-java-version or newer, and otherwise on a Temurin build the job downloads beside it.'],
+   'analysed commit is built with it (Java 21 or newer). codiqo itself, its plugins and the language server, needs ' \
+   'Java 25 or newer, and runs on that JDK when it is jdtls-java-version or newer, and otherwise on a Temurin build ' \
+   'the job downloads beside it.'],
   ['job-timeout', '6h',
    'GitLab timeout of the whole job, which works through every pending commit in turn. It can exceed the ' \
    'project timeout but not the runner\'s.'],
