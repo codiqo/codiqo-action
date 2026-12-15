@@ -93,7 +93,9 @@ built a Java model (see Troubleshooting).
   runner's memory (`-XX:MaxRAMPercentage=50`), which is what the largest projects analysed so far
   needed. GitHub's standard runner for private repositories is smaller than the one public
   repositories get, so a large reactor may need a larger or self-hosted runner; exit 137 on a
-  commit is the usual sign.
+  commit is the usual sign. Under Maven with `review` on, the language server also stays up
+  through the commit's test run, beside the test JVMs, so the review can ask it about the code
+  while the tests run: allow about 1.5 GB more than the build and its tests need on their own.
 
 ## Rolling out across an organization
 
