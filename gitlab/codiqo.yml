@@ -274,7 +274,7 @@ spec:
       description: "Limit for one review (-Dcodiqo.review.timeoutMinutes). Empty uses the plugin default of 150 minutes. The review runs inside per-commit-timeout, so with the review on that deadline is raised to at least this limit plus 30 minutes, with a warning. Only with review: true."
       default: ""
     review-temperature:
-      description: "Sampling temperature of the review agents (-Dcodiqo.review.temperature), set on every model call. Empty uses the plugin default of 1.0, the review models' recommended value. Only with review: true."
+      description: "Sampling temperature of the review agents (-Dcodiqo.review.temperature), set on every model call. Empty uses the plugin default of 1.0, the sampling the review models were chosen at. Only with review: true."
       default: ""
     review-top-p:
       description: "Nucleus-sampling cut-off of the review agents (-Dcodiqo.review.topP). Empty uses the plugin default of 0.95. Only with review: true."

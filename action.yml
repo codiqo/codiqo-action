@@ -365,7 +365,7 @@ inputs:
     required: false
     default: ''
   review-temperature:
-    description: 'Sampling temperature of the review agents (-Dcodiqo.review.temperature), set on every model call. Empty uses the plugin default of 1.0, the review models'' recommended value. Only with review: true.'
+    description: 'Sampling temperature of the review agents (-Dcodiqo.review.temperature), set on every model call. Empty uses the plugin default of 1.0, the sampling the review models were chosen at. Only with review: true.'
     required: false
     default: ''
   review-top-p:
