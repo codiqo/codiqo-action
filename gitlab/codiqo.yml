@@ -243,9 +243,6 @@ spec:
     jdt-use-shared-index:
       description: "Reuse the shared JDT index across runs. Much faster; turn off to force a clean index."
       default: "true"
-    jdt-include-decompiled-sources:
-      description: "Let the language server decompile dependency classes without sources. Slower, and rarely changes blast radius."
-      default: "false"
     jdt-lombok-agent:
       description: "Attach lombok to the language server so call hierarchy resolves the members lombok generates. Turn off for a project that does not use lombok: the agent also widens every caller lookup, which costs time and can reach a JDT failure."
       default: "true"
@@ -396,7 +393,6 @@ codiqo-analyze:
     CODIQO_IN_DRIVER_FACTOR_MAX_DEVIATION: $[[ inputs.driver-factor-max-deviation ]]
     CODIQO_IN_DRIVER_SCORE_CAP_DRY_RUN: $[[ inputs.driver-score-cap-dry-run ]]
     CODIQO_IN_JDT_USE_SHARED_INDEX: $[[ inputs.jdt-use-shared-index ]]
-    CODIQO_IN_JDT_INCLUDE_DECOMPILED_SOURCES: $[[ inputs.jdt-include-decompiled-sources ]]
     CODIQO_IN_JDT_LOMBOK_AGENT: $[[ inputs.jdt-lombok-agent ]]
     CODIQO_IN_JDT_SOURCE_EXCLUSIONS: $[[ inputs.jdt-source-exclusions ]]
     CODIQO_IN_MAX_REQUESTS: $[[ inputs.max-requests ]]
