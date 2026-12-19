@@ -46,6 +46,10 @@ if [ "${CODIQO_BUILD_TOOL:-maven}" = "gradle" ]; then
     #
     cmd+=(${user_props[@]+"${user_props[@]}"})
     cmd+=("codiqoIndexCommits")
+    #
+    # The first Gradle call of the job, so the only one that checks for a newer snapshot of the plugin (prepare-gradle.sh).
+    #
+    cmd+=("-P${CODIQO_GRADLE_REFRESH_PROPERTY}=true")
     cmd+=("-Pcodiqo.apiKey=env:CODIQO_API_KEY")
     cmd+=("-Pcodiqo.commitWindow=${CODIQO_COMMIT_WINDOW}")
     cmd+=("-Pcodiqo.firstParentOnly=${CODIQO_IN_FIRST_PARENT_ONLY:-true}")
@@ -83,6 +87,7 @@ else
     # the healthy historical commits were indexed.
     #
     cmd=("$CODIQO_BUILD_CMD" -B -ntp -e -U -N)
+    cmd+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}" "-D${CODIQO_SNAPSHOT_LOCK_PROPERTY}=${CODIQO_SNAPSHOT_LOCK}" "-D${CODIQO_SNAPSHOT_NORMALIZATION_PROPERTY}=false")
     cmd+=(${extra_args[@]+"${extra_args[@]}"})
     cmd+=(${user_props[@]+"${user_props[@]}"})
     cmd+=("${plugin}:index-commits")
@@ -114,11 +119,13 @@ codiqo::run_step "codiqo-index" "${cmd[@]}" || rc=$?
 # This is the first step to download the Codiqo plugin. A snapshot being published at that moment
 # can leave its metadata pointing at jars the repository does not serve yet, and the step fails to
 # resolve the plugin. Only that failure is retried, once, after the publish has had time to finish;
-# any other failure stops the job as before.
+# any other failure stops the job as before. On Maven the lock is emptied first: the failed call
+# kept the builds it saw half-way through the publish.
 #
 if [ "$rc" -ne 0 ] && grep -qE "(Plugin|Could not find artifact|Could not resolve).*io\.codiqo[.:]codiqo-(maven|gradle)-plugin" "$CODIQO_LOGS_DIR/codiqo-index.log"; then
     codiqo::warn "the Codiqo plugin could not be downloaded, likely while a new snapshot was being published; retrying in 2 minutes."
     sleep 120
+    if [ -n "${CODIQO_SNAPSHOT_LOCK:-}" ]; then : > "$CODIQO_SNAPSHOT_LOCK"; fi
     rc=0
     codiqo::run_step "codiqo-index" "${cmd[@]}" || rc=$?
 fi

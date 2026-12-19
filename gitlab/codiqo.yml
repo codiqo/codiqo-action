@@ -160,7 +160,7 @@ spec:
       description: "Skip tests in the forked build. Much faster and useful for a first trial, but produces no coverage data."
       default: "false"
     time-machine:
-      description: "Load the Codiqo time-machine core extension into the host Maven, so a historical commit resolves the snapshot dependencies it had at the time rather than the latest ones. Maven only."
+      description: "Resolve a historical commit's snapshot dependencies as they were at the time rather than the latest ones, in the host Maven and in the commit's build. false stops that pinning; the time-machine core extension still loads into the host Maven, since it also holds Codiqo's own snapshot builds for the job. Maven only."
       default: "true"
     dump-analysis:
       description: "Write the submission document the API receives to disk. On its own it lands in a temporary file that dies with the runner; set analysis-output-directory to somewhere you collect if you actually want to read it."

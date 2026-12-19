@@ -350,7 +350,7 @@ not fit — so lowering `per-commit-timeout` shortens the run instead of failing
 | --- | --- | --- |
 | `exclude-reverted-commits` | `true` | Analysing a revert also retroactively excludes what it reverted, so reverted work stops counting. |
 | `ignore-coverage` | `false` | Skip tests in the forked build. Much faster, no coverage data. Maven only in that sense: under Gradle the tasks are on the action's own command line, so this drops jacoco and the coverage analysis but does not stop the tests — use `gradle-tasks` for that. |
-| `time-machine` | `true` | Resolve a historical commit's snapshot dependencies as of that commit. Maven only. |
+| `time-machine` | `true` | Resolve a historical commit's snapshot dependencies as of that commit. `false` stops the pinning only: the extension still loads, as it keeps Codiqo's own snapshot builds for the job. Maven only. |
 | `dump-analysis` | `true` | Write the submission document to disk. Without `analysis-output-directory` it lands in a runner temporary file and is not collected. |
 | `analysis-output-directory` | `''` | Where the dumped submission document is written. Point it inside the log directory to have it uploaded; one document per commit, so mind artifact size. Scoring is server-side here, so no local HTML report is produced. |
 | `stop-on-first-failure` | `true` | Stop at the first commit that genuinely fails to analyse (timeout, OOM, failed analysis run). Commits codiqo excludes do not count. A failure that halts the project in Codiqo stops the run either way. A commit that a repository refuses with HTTP 429 (Too Many Requests) is retried once after a ten-minute pause; if it fails again, the run stops either way, and the commits left unattempted stay pending for the next run. |
@@ -514,12 +514,18 @@ understated blast radius, because the language server silently ended up with no 
 
 ## How it works
 
-1. **Index.** `index-commits` reports which commits within `commit-window` still need analysis,
+1. **Time machine.** On Maven the Codiqo core extension is resolved and placed on the host
+   Maven's extension classpath, so a historical commit resolves the snapshot dependencies it had
+   at the time rather than today's. Without it, a `dependencyManagement` entry removed later makes
+   an old commit fail as a broken POM before analysis starts. The extension also keeps Codiqo's
+   own snapshot builds for the job: the index call resolves the plugin and the jars it injects
+   into each commit's build, records the build of each, and every later call takes those builds.
+   On Gradle the first call checks for a newer plugin and the later ones keep it. A snapshot of
+   Codiqo published while the job runs, one module after another, then cannot pair a new module
+   with the previous plugin; a job that starts in the middle of such a publish can still keep a
+   mixed set.
+2. **Index.** `index-commits` reports which commits within `commit-window` still need analysis,
    **oldest first**, capped at `max-commits-per-run`.
-2. **Time machine.** The Codiqo core extension is resolved and placed on the host Maven's
-   extension classpath, so a historical commit resolves the snapshot dependencies it had at the
-   time rather than today's. Without it, a `dependencyManagement` entry removed later makes an old
-   commit fail as a broken POM before analysis starts.
 3. **Submit.** Each commit is analysed in turn under its own deadline: the project is built,
    coverage and static analysis are collected, the call graph is resolved, and the result is
    submitted. Commits run sequentially on purpose — two full builds plus two language servers on

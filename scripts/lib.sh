@@ -392,6 +392,33 @@ CODIQO_GRADLE_LISTING_LIMIT=10000
 CODIQO_GRADLE_TOOLCHAIN_PROPERTY="codiqo.action.buildJavaRelease"
 
 #
+# The project property that lets one Gradle invocation, the first of the job (index-commits.sh), check the
+# repositories for a newer snapshot of the Codiqo plugin; the init script (prepare-gradle.sh) keeps every later one on
+# what that call resolved.
+#
+# shellcheck disable=SC2034 # read by index-commits.sh and prepare-gradle.sh
+CODIQO_GRADLE_REFRESH_PROPERTY="codiqo.action.refreshPlugin"
+
+#
+# The time machine's property that keeps Codiqo's own snapshot builds for the job. Every Maven call that runs the plugin
+# passes the job's lock file (CODIQO_SNAPSHOT_LOCK, emptied by prepare-time-machine.sh): the first call to resolve a
+# Codiqo snapshot appends the build it took, and every later call takes that build.
+#
+# shellcheck disable=SC2034 # read by index-commits.sh and submit-analyses.sh
+CODIQO_SNAPSHOT_LOCK_PROPERTY="codiqo.timemachine.snapshotLock"
+
+#
+# Maven's resolver property that copies each timestamped snapshot it resolves over the artifact's -SNAPSHOT.jar, which
+# is the file it then hands out. The calls that pass the lock turn it off. A project that depends on a Codiqo artifact
+# itself resolves that dependency to the newest build, while the plugin keeps the job's build, and both read the same
+# -SNAPSHOT.jar: in a real run after a second publish, the project's dependency named build 2 while its file held
+# build 1, the plugin's. Off, each reads its own timestamped file. prepare-time-machine.sh turns it off too, so the
+# extension's class path names its timestamped jar.
+#
+# shellcheck disable=SC2034 # read by prepare-time-machine.sh, index-commits.sh and submit-analyses.sh
+CODIQO_SNAPSHOT_NORMALIZATION_PROPERTY="aether.artifactResolver.snapshotNormalization"
+
+#
 # The JDK choose-maven-jdk.sh chose for Maven when the build's JDK is older than the plugin's Java. It applies to
 # the action's own scripts only, here, rather than by moving JAVA_HOME for the whole job: the caller's later steps
 # keep the JDK java-version installed. Only JAVA_HOME moves, which mvn and ./mvnw start on: each commit's fork
