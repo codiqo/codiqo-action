@@ -251,6 +251,9 @@ fi
 if [ "${CODIQO_IN_RESOLVE_DEPENDENCIES:-false}" = "true" ] && [ "$build_tool" != "gradle" ]; then
     codiqo::step "Resolve dependencies" resolve-dependencies.sh
 fi
+if [ "$build_tool" != "gradle" ]; then
+    codiqo::step "Prepare the time-machine host extension" prepare-time-machine.sh
+fi
 if [ "$build_tool" = "gradle" ]; then
     codiqo::step "Prepare the Codiqo Gradle init script" prepare-gradle.sh
 fi
@@ -259,9 +262,6 @@ codiqo::step "Index commits" index-commits.sh
 missing_count="$(codiqo::step_output missing-count)"
 
 if [ "${missing_count:-0}" != "0" ]; then
-    if [ "${CODIQO_IN_TIME_MACHINE:-true}" = "true" ] && [ "$build_tool" != "gradle" ]; then
-        codiqo::step "Prepare the time-machine host extension" prepare-time-machine.sh
-    fi
     if [ "${CODIQO_IN_REVIEW:-true}" = "true" ]; then
         codiqo::step "Set up Node.js for the OpenCode install" setup-node.sh
         codiqo::step "Set up OpenCode ${CODIQO_IN_OPENCODE_VERSION:-}" setup-opencode.sh

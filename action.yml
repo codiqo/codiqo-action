@@ -205,7 +205,7 @@ inputs:
     required: false
     default: 'false'
   time-machine:
-    description: 'Load the Codiqo time-machine core extension into the host Maven, so a historical commit resolves the snapshot dependencies it had at the time rather than the latest ones. Maven only.'
+    description: 'Resolve a historical commit''s snapshot dependencies as they were at the time rather than the latest ones, in the host Maven and in the commit''s build. false stops that pinning; the time-machine core extension still loads into the host Maven, since it also holds Codiqo''s own snapshot builds for the job. Maven only.'
     required: false
     default: 'true'
   dump-analysis:
@@ -563,6 +563,19 @@ runs:
       run: "$GITHUB_ACTION_PATH/scripts/resolve-dependencies.sh"
 
     #
+    # Before the first call that runs the plugin, whatever time-machine says: the extension also keeps Codiqo's own
+    # snapshot builds for the job, in a lock every Maven call that runs the plugin shares.
+    #
+    - name: Prepare the time-machine host extension
+      if: inputs.build-tool != 'gradle'
+      shell: bash
+      run: "$GITHUB_ACTION_PATH/scripts/prepare-time-machine.sh"
+      env:
+        CODIQO_IN_VERSION: ${{ inputs.codiqo-version }}
+        CODIQO_IN_PLUGIN_REPOSITORY_URL: ${{ inputs.plugin-repository-url }}
+        CODIQO_IN_TIME_MACHINE_REPOSITORIES: ${{ inputs.time-machine-repositories }}
+
+    #
     # Writes the init script that applies the plugin to the analysed build without editing it.
     # Must run before index-commits, which is the first step to invoke Gradle.
     #
@@ -612,18 +625,6 @@ runs:
         key: codiqo-fetch-${{ runner.os }}-${{ inputs.codiqo-version }}-${{ steps.index.outputs.resolved-jdtls-version || inputs.jdtls-version || 'default' }}
         restore-keys: |
           codiqo-fetch-${{ runner.os }}-
-
-    #
-    # Skipped when nothing is pending, so a quiet repository costs no resolution round-trip.
-    #
-    - name: Prepare the time-machine host extension
-      if: inputs.time-machine == 'true' && inputs.build-tool != 'gradle' && steps.index.outputs.missing-count != '0'
-      shell: bash
-      run: "$GITHUB_ACTION_PATH/scripts/prepare-time-machine.sh"
-      env:
-        CODIQO_IN_VERSION: ${{ inputs.codiqo-version }}
-        CODIQO_IN_PLUGIN_REPOSITORY_URL: ${{ inputs.plugin-repository-url }}
-        CODIQO_IN_TIME_MACHINE_REPOSITORIES: ${{ inputs.time-machine-repositories }}
 
     #
     # The OpenCode binary is about 180 MB and immutable per version, so it is cached rather than

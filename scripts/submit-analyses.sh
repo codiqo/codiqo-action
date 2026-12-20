@@ -250,6 +250,7 @@ codiqo::halt_project() {
         return 1
     fi
     local halt=("$CODIQO_BUILD_CMD" -B -ntp -N)
+    halt+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}" "-D${CODIQO_SNAPSHOT_LOCK_PROPERTY}=${CODIQO_SNAPSHOT_LOCK}" "-D${CODIQO_SNAPSHOT_NORMALIZATION_PROPERTY}=false")
     halt+=(${extra_args[@]+"${extra_args[@]}"})
     halt+=(${user_props[@]+"${user_props[@]}"})
     halt+=("${plugin}:halt-project")
@@ -518,7 +519,11 @@ for commit in "${commits[@]}"; do
             #
             cmd=("$CODIQO_BUILD_CMD" -B -ntp -e -U -N)
             if [ -n "${CODIQO_IN_MAVEN_PARALLELISM:-}" ]; then cmd+=(-T "${CODIQO_IN_MAVEN_PARALLELISM}"); fi
-            if [ -n "${CODIQO_TM_EXT_CLASSPATH:-}" ]; then cmd+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}"); fi
+            #
+            # -U still refreshes the project's own snapshots for each commit; Codiqo's come from the job's lock
+            # (prepare-time-machine.sh), which keeps the build the first call to resolve each one took.
+            #
+            cmd+=("-Dmaven.ext.class.path=${CODIQO_TM_EXT_CLASSPATH}" "-D${CODIQO_SNAPSHOT_LOCK_PROPERTY}=${CODIQO_SNAPSHOT_LOCK}" "-D${CODIQO_SNAPSHOT_NORMALIZATION_PROPERTY}=false")
             cmd+=(${extra_args[@]+"${extra_args[@]}"})
             cmd+=(${user_props[@]+"${user_props[@]}"})
             cmd+=("${plugin}:submit-commit-analysis")

@@ -39,14 +39,23 @@ if [ "$manage" = "yes" ]; then
 
     #
     # A snapshot is a changing module, and Gradle caches one for 24 hours — while a copy picked up
-    # from mavenLocal() is never freshness-checked at all. The Maven path passes -U on every
-    # invocation, so without this the two tools would analyse the same commit with plugins built a
-    # day apart, and the version string in the summary would read 1.0-SNAPSHOT either way. Scoped
-    # to the initscript classpath, so the analysed project's own dependencies are untouched.
+    # from mavenLocal() is never freshness-checked at all. The first Gradle call of the job
+    # (index-commits.sh, which sets the refresh property) checks the repository, as the Maven path's
+    # first call does, so a job does not run a plugin built a day earlier. Every later call
+    # keeps what this job resolved, by trusting a cached entry only as long as the job has run: one
+    # checked again during a publish of codiqo, which uploads one module after another, could pair a
+    # new module with the previous plugin. An entry from an earlier job (a restored or self-hosted
+    # Gradle home), or one a commit's Gradle keeps in another cache layout (caches/modules-2/metadata-*),
+    # is older than that and is checked again. Gradle keeps one entry per snapshot version for the whole Gradle home,
+    # so this holds only while no other job uses that home: a job that checks the repository after a publish
+    # replaces the entry, and a later call of this job then takes the newer build without checking. The Maven path's
+    # lock names each build, and so has no such gap.
+    # Scoped to the initscript classpath, so the analysed project's own dependencies are untouched.
     #
     freshness="    configurations.classpath {
-        resolutionStrategy.cacheChangingModulesFor 0, 'seconds'
-        resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+        def seconds = gradle.startParameter.projectProperties['${CODIQO_GRADLE_REFRESH_PROPERTY}'] == 'true' ? 0 : (int) Math.max(0L, System.currentTimeMillis().intdiv(1000L) - $(date +%s)L)
+        resolutionStrategy.cacheChangingModulesFor seconds, 'seconds'
+        resolutionStrategy.cacheDynamicVersionsFor seconds, 'seconds'
     }"
 fi
 
