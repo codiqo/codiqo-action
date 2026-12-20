@@ -581,7 +581,7 @@ jobs:
             CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=./gradlew CODIQO_GRADLE_INIT="$work/init.gradle" \
             CODIQO_COMMIT_WINDOW=P1Y CODIQO_IN_MAX_COMMITS=1 CODIQO_OUTPUT_FILE="$work/outputs" \
             "$GITHUB_WORKSPACE/scripts/index-commits.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
-          grep -q -E -- '-Pcodiqo.missingAnalysesLimit=10000( |$)' "$work/calls" || fail "the index was capped before the old Gradle commits were dropped"
+          grep -q -E -- '-Pcodiqo.missingAnalysesLimit=16384( |$)' "$work/calls" || fail "the index was capped before the old Gradle commits were dropped"
           test "$(cat "$work/missing")" = "$floor" || fail "the capped list is not the first commit the plugin can run on"
           grep -q "::warning::skipping 1 listed commit(s) that pin a Gradle release older than 9.1 (the oldest pins Gradle 8.14.1)" "$work/out" \
             || fail "no warning named the dropped commits"
@@ -603,7 +603,7 @@ jobs:
             CODIQO_LOGS_DIR="$work/logs" CODIQO_BUILD_TOOL=gradle CODIQO_BUILD_CMD=gradle CODIQO_GRADLE_INIT="$work/init.gradle" \
             CODIQO_COMMIT_WINDOW=P1Y CODIQO_IN_MAX_COMMITS=1 \
             "$GITHUB_WORKSPACE/scripts/index-commits.sh" > "$work/out" 2>&1 || { cat "$work/out"; exit 1; }
-          grep -q -- '-Pcodiqo.missingAnalysesLimit=1' "$work/calls" || fail "max-commits-per-run did not reach a Gradle on PATH"
+          grep -q -E -- '-Pcodiqo.missingAnalysesLimit=1( |$)' "$work/calls" || fail "max-commits-per-run did not reach a Gradle on PATH"
           # a Gradle on PATH has no known limit, so it moves only off a build JDK older than the plugin's Java,
           # and daemon JVM criteria that ask for an older Java are left alone with a warning
           # shellcheck disable=SC2016 # the inner bash expands these, from its own arguments
