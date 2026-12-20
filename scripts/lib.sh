@@ -380,10 +380,10 @@ CODIQO_BUILD_MIN_JAVA=21
 #
 # How many missing commits the Gradle index asks the server for when it filters them itself (index-commits.sh):
 # the most the server returns (the limit parameter's maximum in codiqo's API), far more than max-commits-per-run,
-# so the commits it drops hide the ones after them only past ten thousand.
+# so the commits it drops hide the ones after them only past that many.
 #
 # shellcheck disable=SC2034 # read by index-commits.sh
-CODIQO_GRADLE_LISTING_LIMIT=10000
+CODIQO_GRADLE_LISTING_LIMIT=16384
 
 #
 # The project property that names the build JDK's release when Gradle runs on another JDK, which the init script
