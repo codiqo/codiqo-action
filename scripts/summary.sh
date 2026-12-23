@@ -40,9 +40,13 @@ skipped="${CODIQO_SUMMARY_SKIPPED:-0}"
     fi
     if [ "$missing" = "0" ] && [ "$skipped" != "0" ]; then
         printf 'Every commit that required analysis pins a Gradle release older than 9.1, which the codiqo Gradle plugin cannot run on. Upgrade the Gradle wrapper to 9.1 or newer for later commits to be analysed.\n'
+    elif [ -z "${CODIQO_SUMMARY_MISSING:-}" ]; then
+        printf 'The run ended before the commits were indexed, so nothing was analysed. The job log names the cause.\n'
     elif [ "$missing" = "0" ]; then
         printf 'No commits required analysis. If that is unexpected, check the clone holds every commit (%s) — an incomplete clone makes Codiqo skip commits whose parent is missing locally.\n' "$(codiqo::full_history_hint)"
     elif [ "$failed" != "0" ]; then
         printf 'Some commits failed. The per-commit logs are in the `%s` artifact.\n' "${CODIQO_IN_LOG_ARTIFACT_NAME:-codiqo-analyze-logs}"
+    elif [ -z "${CODIQO_SUMMARY_ANALYSED:-}" ]; then
+        printf 'The run ended before it finished the pending commits, so the counts above are incomplete. The job log names the cause.\n'
     fi
 } >> "$summary_file"

@@ -181,13 +181,25 @@ codiqo::emit_log_warnings() {
         return 0
     fi
     pattern=$(codiqo::_log_line_pattern)
-    found=$(grep -c -E "$pattern" "$log" 2>/dev/null || true)
+    # -a: one byte a test printed that is no text makes grep report "binary file matches" in place of the lines
+    found=$(grep -a -c -E "$pattern" "$log" 2>/dev/null || true)
     if [ -z "$found" ] || [ "$found" = "0" ]; then
         return 0
     fi
     codiqo::group "$(basename "$log"): $found flagged line(s) (last $limit)"
-    grep -E "$pattern" "$log" | tail -n "$limit" || true
+    grep -a -E "$pattern" "$log" | tail -n "$limit" || true
     codiqo::endgroup
+}
+
+#
+# The language-server version the plugin named while indexing, or nothing when the file is absent or
+# names none. sed rather than grep: a grep without a match fails its pipeline, which under
+# `set -euo pipefail` ended the calling script without a message.
+#
+codiqo::resolved_jdtls_version() {
+    if [ -f "$CODIQO_METADATA_FILE" ]; then
+        sed -n -E 's/^jdtlsVersion=([A-Za-z0-9._-]+)$/\1/p' "$CODIQO_METADATA_FILE" | tail -1
+    fi
 }
 
 #

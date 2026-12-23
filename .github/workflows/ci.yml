@@ -353,6 +353,105 @@ jobs:
       # Maven Central throttles busy addresses with HTTP 429 for minutes at a time, and a hosted runner
       # shares its address. A 429, a 5xx or no response is waited out; a 404 is final at once; and the
       # last status reaches setup-maven.sh, whose message must not blame maven-version for a rate limit.
+      - name: the status line shows the OpenCode server only while it runs
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp "$(command -v bash)" "$work/opencode"
+          cat > "$work/build" <<'SH'
+          sleep 3
+          "$1/opencode" -c 'while :; do :; done' & server=$!
+          sleep 5
+          kill "$server"
+          sleep 3
+          exit 3
+          SH
+          rc=0
+          CODIQO_HEARTBEAT_INTERVAL=1 bash -c '
+            set -euo pipefail
+            . scripts/lib.sh
+            bash "$1/build" "$1" 2> /dev/null &
+            codiqo::heartbeat_wait $! probe "$1/none" "$(date +%s)"' _ "$work" > "$work/log" || rc=$?
+          cat "$work/log"
+          test "$rc" = 3 || { echo "::error::the build's exit code was lost ($rc)"; exit 1; }
+          # one busy core, so a share of the machine above zero
+          grep -Eq '\| top: [^|]+ \| opencode [0-9.]+G cpu ([1-9][0-9]*\.[0-9]|0\.[1-9])% \| cpu ' "$work/log" \
+            || { echo "::error::no OpenCode segment with its CPU share"; exit 1; }
+          for line in "$(head -1 "$work/log")" "$(tail -1 "$work/log")"; do
+            case "$line" in *'| opencode '*) echo "::error::OpenCode shown while it did not run: $line"; exit 1 ;; esac
+          done
+
+      - name: configuration values reach the later steps as written
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          repo="$PWD"
+          fail() { echo "::error::$1"; exit 1; }
+          git init -q "$work/repo"
+          cd "$work/repo"
+          git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+          touch aTest
+          resolve() {
+            rm -rf "$work/w" "$work/env"
+            env -u MAVEN_OPTS CODIQO_ENV_FILE="$work/env" CODIQO_WORK_DIR="$work/w" CODIQO_LOGS_DIR="$work/logs" \
+              CODIQO_IN_VERSION=1.0 CODIQO_IN_MAVEN_VERSION=3.9.16 "$@" "$repo/scripts/resolve-config.sh" > "$work/out" 2>&1
+          }
+          resolve CODIQO_IN_MAVEN_OPTS=$'-Da=b\n-Dc=d\n' CODIQO_IN_MAVEN_ARGS='--tests *Test' || fail "the configuration was refused"
+          grep -qxF 'MAVEN_OPTS=-Da=b -Dc=d -XX:MaxRAMPercentage=50' "$work/env" || fail "maven-opts was split over lines"
+          grep -qxF '*Test' "$work/w/build-args" || fail "maven-args was expanded against the workspace"
+          for bad in CODIQO_IN_HEARTBEAT_INTERVAL=0 CODIQO_IN_HEARTBEAT_INTERVAL=30s CODIQO_IN_TAIL_LINES=all; do
+            if resolve "$bad"; then fail "$bad was accepted"; fi
+          done
+
+      - name: logs, summary and language-server version survive odd input
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          fail() { echo "::error::$1"; exit 1; }
+          printf '[WARNING] deepen the clone\n\000\377\n' > "$work/binary.log"
+          warnings="$(LC_ALL=C.UTF-8 bash -c '. scripts/lib.sh; codiqo::emit_log_warnings "$1"' _ "$work/binary.log")"
+          grep -qxF '[WARNING] deepen the clone' <<< "$warnings" || fail "a log with binary bytes hid its warnings"
+
+          version() { CODIQO_METADATA_FILE="$1" bash -c 'set -euo pipefail; . scripts/lib.sh; v=$(codiqo::resolved_jdtls_version); echo "[$v]"'; }
+          echo 'other=1' > "$work/metadata"
+          test "$(version "$work/metadata")" = '[]' || fail "metadata without a version ended the script"
+          test "$(version "$work/none")" = '[]' || fail "missing metadata ended the script"
+          echo 'jdtlsVersion=1.62.0' >> "$work/metadata"
+          test "$(version "$work/metadata")" = '[1.62.0]' || fail "the language-server version was not read"
+
+          summary() { rm -f "$work/summary"; env CODIQO_SUMMARY_FILE="$work/summary" "$@" ./scripts/summary.sh; cat "$work/summary"; }
+          grep -q 'before the commits were indexed' <<< "$(summary)" || fail "a failed index reads as nothing to do"
+          grep -q 'No commits required analysis' <<< "$(summary CODIQO_SUMMARY_MISSING=0)" || fail "an empty index is not reported"
+          grep -q 'counts above are incomplete' <<< "$(summary CODIQO_SUMMARY_MISSING=3)" || fail "an unfinished run is not reported"
+
+      - name: redaction covers the credentials inside settings.xml and JSON
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export CODIQO_IN_SETTINGS_XML="$work/settings.xml" GITLAB_CI=true CI_PROJECT_DIR="$work"
+          mkdir -p "$work/.codiqo/logs"
+          cat > "$work/settings.xml" <<'XML'
+          <settings><servers>
+            <server><username>robot</username><password>pass&amp;word-one</password></server>
+            <server><username>robot</username><password>${env.PLACEHOLDER}</password></server>
+            <server><configuration><httpHeaders><property><name>X</name><value>header-token-two</value></property></httpHeaders></configuration></server>
+          </servers></settings>
+          XML
+          # shellcheck disable=SC2016 # Maven's placeholder, which nothing here expands
+          {
+            echo 'plain pass&word-one escaped pass&amp;word-one header header-token-two'
+            echo "basic $(printf 'robot:pass&word-one' | base64)"
+            echo '{"output":"quo\"ted-three"} kept ${env.PLACEHOLDER} robot'
+          } > "$work/.codiqo/logs/a.log"
+          # `finish` is the after_script of a cancelled GitLab job, where settings.xml is still a file's path
+          THIRD='quo"ted-three' CODIQO_REDACT_ENV_NAMES=THIRD ./scripts/run.sh finish
+          cat "$work/.codiqo/logs/a.log"
+          diff - "$work/.codiqo/logs/a.log" <<'LOG'
+          plain *** escaped *** header ***
+          basic ***
+          {"output":"***"} kept ${env.PLACEHOLDER} robot
+          LOG
+
       - name: downloads wait out a rate limit but not a missing file
         run: |
           set -euo pipefail

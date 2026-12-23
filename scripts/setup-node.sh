@@ -57,7 +57,11 @@ else
         codiqo::die "SHA-256 mismatch for $name.tar.gz: expected ${expected:-nothing}, got $actual."
     fi
 
-    tar -xzf "$download_dir/$name.tar.gz" -C "$install_root"
+    # unpacked beside its final name, so a job killed halfway leaves no partial install for the next to reuse
+    rm -rf "$node_home.partial" "$node_home"
+    mkdir -p "$node_home.partial"
+    tar -xzf "$download_dir/$name.tar.gz" -C "$node_home.partial" --strip-components=1
+    mv "$node_home.partial" "$node_home"
     rm -rf "$download_dir"
     codiqo::log "installed Node.js $version to $node_home."
 fi

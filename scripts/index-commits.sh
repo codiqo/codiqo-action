@@ -221,11 +221,7 @@ codiqo::output "missing-file" "$CODIQO_MISSING_FILE"
 # plugin default change would otherwise leave the stale archive in the cache and download the new one
 # on every ephemeral runner. An old plugin writes no file, and the action then falls back to the input.
 #
-resolved_jdtls_version=""
-if [ -f "$CODIQO_METADATA_FILE" ]; then
-    resolved_jdtls_version=$(grep -E '^jdtlsVersion=[A-Za-z0-9._-]+$' "$CODIQO_METADATA_FILE" | tail -1 | cut -d= -f2-)
-fi
-codiqo::output "resolved-jdtls-version" "$resolved_jdtls_version"
+codiqo::output "resolved-jdtls-version" "$(codiqo::resolved_jdtls_version)"
 
 if [ "$missing_count" -eq 0 ] && [ "$dropped" -gt 0 ]; then
     codiqo::log "no commits require analysis that the codiqo Gradle plugin can run on: every listed commit pins a Gradle release older than 9.1."

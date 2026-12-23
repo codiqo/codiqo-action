@@ -150,6 +150,16 @@ codiqo::finish() {
     exit "$rc"
 }
 
+#
+# A masked GitLab variable must be a single line, so a settings.xml holding credentials is kept as a File
+# variable, whose value is the path of a file the runner writes; the scripts take the content. Read before either mode starts:
+# the redaction needs the credentials it holds, and `finish` redacts in a shell of its own.
+#
+if [ -n "${CODIQO_IN_SETTINGS_XML:-}" ] && [ -f "${CODIQO_IN_SETTINGS_XML}" ]; then
+    CODIQO_IN_SETTINGS_XML="$(cat "${CODIQO_IN_SETTINGS_XML}")"
+    export CODIQO_IN_SETTINGS_XML
+fi
+
 mkdir -p "$CODIQO_LOGS_DIR" "$CODIQO_WORK_DIR" "$CODIQO_TOOL_CACHE"
 
 if [ "$mode" = "finish" ]; then
@@ -203,15 +213,6 @@ if codiqo::on_gitlab; then
 fi
 
 codiqo::require_tools
-
-#
-# A masked GitLab variable must be a single line, so a settings.xml holding credentials is kept as a File
-# variable, whose value is the path of a file the runner writes; the scripts take the content.
-#
-if [ -n "${CODIQO_IN_SETTINGS_XML:-}" ] && [ -f "${CODIQO_IN_SETTINGS_XML}" ]; then
-    CODIQO_IN_SETTINGS_XML="$(cat "${CODIQO_IN_SETTINGS_XML}")"
-    export CODIQO_IN_SETTINGS_XML
-fi
 
 #
 # What action.yml computes from its expressions rather than passing straight through.

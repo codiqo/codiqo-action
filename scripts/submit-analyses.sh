@@ -42,10 +42,7 @@ codiqo::read_lines_into extra_args "$CODIQO_WORK_DIR/build-args"
 # from an older key can carry last run's language-server archive, which the plugin would ignore and the
 # cache would then keep re-saving under the new key — ~100 MB a runner keeps restoring for nothing.
 #
-resolved_jdtls_version=""
-if [ -f "$CODIQO_METADATA_FILE" ]; then
-    resolved_jdtls_version=$(grep -E '^jdtlsVersion=[A-Za-z0-9._-]+$' "$CODIQO_METADATA_FILE" | tail -1 | cut -d= -f2-)
-fi
+resolved_jdtls_version=$(codiqo::resolved_jdtls_version)
 if [ -n "$resolved_jdtls_version" ] && [ -d "$HOME/.cache/fetch" ]; then
     for archive in "$HOME"/.cache/fetch/jdt-language-server-*.tar.gz; do
         [ -e "$archive" ] || continue

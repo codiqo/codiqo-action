@@ -545,7 +545,8 @@ for example `[stage] cpd finished in 3m10s (peak heap 5 GB/8 GB)`. Both come fro
 GitHub masks registered secrets in the **live** log only — artifact bytes are uploaded verbatim.
 List any sensitive environment variable in `redact-env-names` and the action scrubs its value, its
 base64 form, and its `user:value` Basic-auth form before upload. `api-key` and `settings-xml` are
-always scrubbed. Commit author identity is excluded by default; set `log-commit-authors: true` if
+always scrubbed, and so is every password, passphrase and HTTP header value written in `settings-xml`.
+Values shorter than eight characters are not. Commit author identity is excluded by default; set `log-commit-authors: true` if
 you want it.
 
 ## Troubleshooting

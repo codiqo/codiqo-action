@@ -5,15 +5,19 @@ GitHub masks registered secrets in the *live* log only. Artifact bytes are uploa
 as written, so anything a Maven plugin echoed to stdout — a settings.xml dump, a wagon
 authentication trace — would leave the runner in the clear.
 
-Secret names come from CODIQO_REDACT_ENV_NAMES (newline or comma separated). Values are
-replaced byte-wise, longest first, so a secret that contains another is not partly revealed.
-Base64 forms are covered because HTTP Basic auth traces carry the credential encoded.
+Secret names come from CODIQO_REDACT_ENV_NAMES (newline or comma separated). The passwords,
+passphrases and HTTP header values inside the settings.xml are secrets of their own: a build prints
+one of them, hardly ever the whole file. Values are replaced byte-wise, longest first, so a secret that contains another is not partly revealed.
+Base64 forms are covered because HTTP Basic auth traces carry the credential encoded, and JSON
+forms because the review trace is JSON, which escapes quotes and backslashes.
 
 Best-effort by design: the caller ignores a non-zero exit and warns instead, because losing
 the log artifact would cost more than it saves.
 """
 
 import base64
+import html
+import json
 import os
 import re
 import sys
@@ -56,11 +60,31 @@ def basic_auth_users() -> list[bytes]:
     return [name for name in dict.fromkeys(found) if name]
 
 
+def settings_secrets() -> list[bytes]:
+    """The credentials written out in the settings.xml, as the file spells them and unescaped."""
+    settings = os.environb.get(b"CODIQO_SETTINGS_XML", b"")
+    found = [match[1] for match in re.findall(rb"<(password|passphrase)>(.*?)</\1>", settings, re.S)]
+    for headers in re.findall(rb"<httpHeaders>(.*?)</httpHeaders>", settings, re.S):
+        found += re.findall(rb"<value>(.*?)</value>", headers, re.S)
+    out = []
+    for raw in found:
+        raw = raw.strip()
+        cdata = re.fullmatch(rb"<!\[CDATA\[(.*)\]\]>", raw, re.S)
+        if cdata:
+            out.append(cdata[1])
+        # ${env.NAME} is a placeholder Maven fills in; the value itself is not in the file
+        elif not re.fullmatch(rb"\$\{[^}]*\}", raw):
+            out += [raw, os.fsencode(html.unescape(os.fsdecode(raw)))]
+    return out
+
+
 def variants(value: bytes, users: list[bytes]) -> list[bytes]:
     """Every encoding of the secret that could plausibly appear in a log."""
     out = [value]
     if b"\n" in value:
         out.append(value.replace(b"\n", b"\r\n"))
+    text = os.fsdecode(value)
+    out += [os.fsencode(json.dumps(text, ensure_ascii=ascii_only)[1:-1]) for ascii_only in (False, True)]
     out.append(base64.b64encode(value))
     # Maven and wagon log Basic auth as base64("user:secret"), so the raw value alone is not
     # enough to catch a leaked credential.
@@ -72,8 +96,7 @@ def variants(value: bytes, users: list[bytes]) -> list[bytes]:
 def collect() -> list[bytes]:
     needles: list[bytes] = []
     users = basic_auth_users()
-    for name in secret_names():
-        raw = os.environb.get(name.encode(), b"")
+    for raw in [os.environb.get(name.encode(), b"") for name in secret_names()] + settings_secrets():
         if len(raw) < MIN_LENGTH:
             continue
         for candidate in variants(raw, users):

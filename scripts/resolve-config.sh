@@ -319,8 +319,11 @@ if [ -n "$raw_args" ]; then
             done
             ;;
         *)
+            # word splitting is wanted, globbing is not: `--tests *Test` must not match workspace files
+            set -f
             # shellcheck disable=SC2086 # deliberate word splitting of a single-line value
             for word in $raw_args; do printf '%s\n' "$word" >> "$args_file"; done
+            set +f
             ;;
     esac
 fi
@@ -367,6 +370,21 @@ if [ -n "$props_input" ]; then
     done
 fi
 
+# -------------------------------------------------------------------------------------- logs
+
+#
+# Refused here rather than where they are used: an interval of 0 prints status lines without a pause,
+# and a line count `tail` cannot read fails the submit step before it reports its counts.
+#
+heartbeat_interval="${CODIQO_IN_HEARTBEAT_INTERVAL:-30}"
+case "$heartbeat_interval" in
+    *[!0-9]* | 0*) codiqo::die "heartbeat-interval-seconds must be a whole number greater than zero, got '$heartbeat_interval'." ;;
+esac
+tail_lines="${CODIQO_IN_TAIL_LINES:-400}"
+case "$tail_lines" in
+    *[!0-9]*) codiqo::die "maven-step-tail-lines must be a whole number, got '$tail_lines'." ;;
+esac
+
 # ------------------------------------------------------------------------------------ exports
 
 codiqo::export CODIQO_WORK_DIR "$CODIQO_WORK_DIR"
@@ -390,8 +408,8 @@ codiqo::export CODIQO_REVIEW_TIMEOUT_MINUTES "$review_timeout_minutes"
 gradle_tasks=$(printf '%s' "${CODIQO_IN_GRADLE_TASKS-test}" | tr '\n' ' ')
 codiqo::export CODIQO_GRADLE_TASKS "$gradle_tasks"
 codiqo::export CODIQO_BUILD_CMD "$build_command"
-codiqo::export CODIQO_HEARTBEAT_INTERVAL "${CODIQO_IN_HEARTBEAT_INTERVAL:-30}"
-codiqo::export CODIQO_TAIL_LINES "${CODIQO_IN_TAIL_LINES:-400}"
+codiqo::export CODIQO_HEARTBEAT_INTERVAL "$heartbeat_interval"
+codiqo::export CODIQO_TAIL_LINES "$tail_lines"
 codiqo::export CODIQO_MISSING_FILE "$CODIQO_WORK_DIR/missing-analyses.txt"
 codiqo::export CODIQO_METADATA_FILE "$CODIQO_WORK_DIR/index-metadata.properties"
 
@@ -405,9 +423,14 @@ codiqo::export CODIQO_METADATA_FILE "$CODIQO_WORK_DIR/index-metadata.properties"
 # included, and any -Xmx the project sets (here or in .mvn/jvm.config) still takes precedence.
 #
 DEFAULT_HEAP_OPTS="-XX:MaxRAMPercentage=50"
-effective_maven_opts="${CODIQO_IN_MAVEN_OPTS:-${MAVEN_OPTS:-}}"
+#
+# One line, since the export is a single KEY=value line: from a block scalar, everything after the
+# first newline, the default heap included, became an environment variable of its own.
+#
+effective_maven_opts=$(printf '%s' "${CODIQO_IN_MAVEN_OPTS:-${MAVEN_OPTS:-}}")
+effective_maven_opts="${effective_maven_opts//$'\n'/ }"
 heap_limit="as set in MAVEN_OPTS"
-if [ "$build_tool" = "maven" ] && ! printf '%s' "$effective_maven_opts" | grep -qE -- '-Xmx|MaxHeapSize|MaxRAMPercentage|MaxRAM='; then
+if [ "$build_tool" = "maven" ] && ! grep -qE -- '-Xmx|MaxHeapSize|MaxRAMPercentage|MaxRAM=' <<< "$effective_maven_opts"; then
     effective_maven_opts="${effective_maven_opts:+$effective_maven_opts }$DEFAULT_HEAP_OPTS"
     heap_limit="$DEFAULT_HEAP_OPTS (the default: half this runner's memory)"
 fi
