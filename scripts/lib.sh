@@ -747,6 +747,28 @@ codiqo::_opencode_sample() {
 }
 
 #
+# What the review's model is doing, from the plugin's last MODEL line in the progress file: calls open,
+# answered and failed, and when the model last sent anything. The model is remote, so a review waiting for
+# it shows in no figure of this machine, and a model that stopped answering looks like one at work: here
+# the age of its last data grows. Empty without a MODEL line, which a plugin too old for it never writes.
+#
+codiqo::_model_summary() {
+    local file="$1"
+    if [ -z "$file" ] || [ ! -s "$file" ]; then
+        return 0
+    fi
+    awk -F '\t' -v now="$(date +%s)" '
+        $2 == "MODEL" && NF >= 6 { open = $3; answered = $4; failed = $5; last = $6; seen = 1 }
+        END {
+            if (!seen) exit
+            printf "model %d open, %d answered", open, answered
+            if (failed > 0) printf ", %d failed", failed
+            age = now - int(last / 1000)
+            if (last > 0) printf ", last data %ds ago", (age > 0 ? age : 0)
+        }' "$file"
+}
+
+#
 # Echo the progress lines appended since the last call, one log line per event, from the file
 # the plugin writes during a commit: tab-separated SESSION (module count), STARTED, SUCCESS,
 # FAILED or SKIPPED lines for each module the build (the Maven fork's event spy or the Gradle
@@ -810,7 +832,7 @@ codiqo::_emit_progress() {
 codiqo::heartbeat_wait() {
     local pid="$1" label="$2" log="$3" start="$4"
     local interval="${CODIQO_HEARTBEAT_INTERVAL:-30}"
-    local waited=0 lines_prev=0 lines_now elapsed slice
+    local waited=0 lines_prev=0 lines_now elapsed slice review
     CODIQO_CPU_BUSY_PREV=0
     CODIQO_CPU_TOTAL_PREV=0
     CODIQO_PROGRESS_SEEN=0
@@ -835,9 +857,14 @@ codiqo::heartbeat_wait() {
         fi
         codiqo::_cpu_sample
         codiqo::_opencode_sample
+        # the model's calls belong to the running review, so they leave the line with its server
+        review="$CODIQO_OPENCODE_TEXT"
+        if [ -n "$review" ]; then
+            review=" | $review$(codiqo::_model_summary "${CODIQO_PROGRESS_FILE:-}" | sed 's/^/ | /')"
+        fi
         printf '[status] %s: %ss elapsed | %s | %s%s | %s %s | log %s lines (+%s)\n' \
             "$label" "$elapsed" "$(codiqo::_mem_summary)" "$(codiqo::_top_process)" \
-            "${CODIQO_OPENCODE_TEXT:+ | $CODIQO_OPENCODE_TEXT}" \
+            "$review" \
             "$CODIQO_CPU_TEXT" "$(codiqo::_load_average)" \
             "$lines_now" "$((lines_now - lines_prev))"
         lines_prev="$lines_now"

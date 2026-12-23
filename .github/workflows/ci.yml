@@ -378,8 +378,10 @@ jobs:
           sleep 3
           exit 3
           SH
+          # the model's calls as the plugin writes them; the last line counts, and only while the server runs
+          printf '1\tMODEL\t1\t0\t0\t0\n1\tMODEL\t2\t37\t1\t%s000\n' "$(date +%s)" > "$work/progress"
           rc=0
-          CODIQO_HEARTBEAT_INTERVAL=1 bash -c '
+          CODIQO_PROGRESS_FILE="$work/progress" CODIQO_HEARTBEAT_INTERVAL=1 bash -c '
             set -euo pipefail
             . scripts/lib.sh
             bash "$1/build" "$1" 2> /dev/null &
@@ -387,10 +389,12 @@ jobs:
           cat "$work/log"
           test "$rc" = 3 || { echo "::error::the build's exit code was lost ($rc)"; exit 1; }
           # one busy core, so a share of the machine above zero
-          grep -Eq '\| top: [^|]+ \| opencode [0-9.]+G cpu ([1-9][0-9]*\.[0-9]|0\.[1-9])% \| cpu ' "$work/log" \
+          grep -Eq '\| top: [^|]+ \| opencode [0-9.]+G cpu ([1-9][0-9]*\.[0-9]|0\.[1-9])% \| ' "$work/log" \
             || { echo "::error::no OpenCode segment with its CPU share"; exit 1; }
+          grep -Eq '% \| model 2 open, 37 answered, 1 failed, last data [0-9]+s ago \| cpu ' "$work/log" \
+            || { echo "::error::no segment for the model's calls"; exit 1; }
           for line in "$(head -1 "$work/log")" "$(tail -1 "$work/log")"; do
-            case "$line" in *'| opencode '*) echo "::error::OpenCode shown while it did not run: $line"; exit 1 ;; esac
+            case "$line" in *'| opencode '* | *'| model '*) echo "::error::OpenCode shown while it did not run: $line"; exit 1 ;; esac
           done
 
       - name: configuration values reach the later steps as written

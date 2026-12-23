@@ -536,7 +536,8 @@ understated blast radius, because the language server silently ended up with no 
 Every Maven invocation writes to its own file under `${{ runner.temp }}/step-logs/`, uploaded as
 an artifact. A status line prints on a heartbeat so a long job stays visibly alive, and warning and
 error lines are echoed back into the live log. While the local review runs, that line also shows the
-memory and CPU of the OpenCode server, for example `opencode 0.6G cpu 0.4%`. During a commit build each module (a Maven
+memory and CPU of the OpenCode server and what the remote model is doing, for example
+`opencode 0.6G cpu 0.4% | model 2 open, 37 answered, last data 3s ago`. During a commit build each module (a Maven
 reactor module or a Gradle project) is also logged as it starts and finishes, for example
 `[module] 319/448 SUCCESS jetty-ee9-servlets in 1m42s`, and so is each analysis stage after it,
 for example `[stage] cpd finished in 3m10s (peak heap 5 GB/8 GB)`. Both come from
