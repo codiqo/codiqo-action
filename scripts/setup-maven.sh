@@ -70,11 +70,12 @@ else
         codiqo::die "SHA-512 mismatch for $archive: expected $expected, got $actual."
     fi
 
-    tar -xzf "$download_dir/$archive" -C "$install_root"
+    unpacked=$(mktemp -d "$install_root/.unpack.XXXXXX")
+    chmod 755 "$unpacked"
+    tar -xzf "$download_dir/$archive" -C "$unpacked" --strip-components=1
     rm -rf "$download_dir"
-    if [ ! -x "$maven_home/bin/mvn" ]; then
-        codiqo::die "the Maven $version archive did not contain bin/mvn."
-    fi
+    codiqo::install_unpacked "$unpacked" "$maven_home" bin/mvn \
+        || codiqo::die "the Maven $version archive did not contain bin/mvn, or could not be moved to $maven_home."
     codiqo::log "installed Maven $version to $maven_home."
 fi
 

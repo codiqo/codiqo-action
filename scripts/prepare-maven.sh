@@ -27,6 +27,14 @@ if [ -n "${CODIQO_IN_SETTINGS_XML:-}" ]; then
     # would mangle or execute a credential containing backticks or $(...).
     #
     printf '%s\n' "${CODIQO_IN_SETTINGS_XML}" > "$settings_file"
+    #
+    # GitHub masks a secret only as a whole, so a password inside this file would show in the live log.
+    # The runner reads these commands off the output and prints them masked.
+    #
+    if ! codiqo::on_gitlab; then
+        CODIQO_SETTINGS_XML="$CODIQO_IN_SETTINGS_XML" python3 "$CODIQO_ACTION_PATH/scripts/redact-logs.py" --masks \
+            || codiqo::warn "the passwords inside settings-xml could not be masked in the live log."
+    fi
     chmod 600 "$settings_file"
     codiqo::log "wrote $settings_file from the settings-xml input ($(wc -c < "$settings_file" | tr -d ' ') bytes)."
 fi

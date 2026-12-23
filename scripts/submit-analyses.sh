@@ -42,10 +42,7 @@ codiqo::read_lines_into extra_args "$CODIQO_WORK_DIR/build-args"
 # from an older key can carry last run's language-server archive, which the plugin would ignore and the
 # cache would then keep re-saving under the new key — ~100 MB a runner keeps restoring for nothing.
 #
-resolved_jdtls_version=""
-if [ -f "$CODIQO_METADATA_FILE" ]; then
-    resolved_jdtls_version=$(grep -E '^jdtlsVersion=[A-Za-z0-9._-]+$' "$CODIQO_METADATA_FILE" | tail -1 | cut -d= -f2-)
-fi
+resolved_jdtls_version=$(codiqo::resolved_jdtls_version)
 if [ -n "$resolved_jdtls_version" ] && [ -d "$HOME/.cache/fetch" ]; then
     for archive in "$HOME"/.cache/fetch/jdt-language-server-*.tar.gz; do
         [ -e "$archive" ] || continue
@@ -275,7 +272,7 @@ codiqo::halt_project() {
 #
 codiqo::abort_run() {
     local index="$1" total="$2" abort="$3"
-    codiqo::error "aborting the run: the project is halted until an administrator resumes it in Codiqo. Cause: $abort"
+    codiqo::error "aborting the run: the project is halted until an administrator resumes it in Codiqo. Cause: $(codiqo::scrub <<< "$abort")"
     codiqo::output "abort-reason" "$abort"
     codiqo::output "analysed-count" "$analysed"
     codiqo::output "failed-count" "$failed"
@@ -351,7 +348,7 @@ codiqo::report_commit_result() {
     if [ -z "$abort" ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] && [ "$attempt" -eq 1 ] &&
         codiqo::rate_limited "$log"; then
         codiqo::warn "commit $commit: a repository refused the build with HTTP 429 (Too Many Requests). Retrying this commit once after a ${rate_limit_pause}s pause."
-        grep -a -m 5 -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" || true
+        grep -a -m 5 -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" | codiqo::scrub || true
         return 2
     fi
 

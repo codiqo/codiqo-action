@@ -141,6 +141,50 @@ codiqo::read_lines_into() {
 }
 
 #
+# Copies build output to the live log without the job's secrets. GitHub masks its own log, the passwords
+# inside settings-xml included (prepare-maven.sh). GitLab masks only the values of masked variables, not a
+# password inside the settings.xml of a File variable. When the redaction cannot run, the text is withheld.
+# Give it a whole log and cut the result: a secret of several lines is not recognised once it is cut.
+#
+codiqo::scrub() {
+    if ! codiqo::on_gitlab; then
+        cat
+        return 0
+    fi
+    CODIQO_SETTINGS_XML="${CODIQO_IN_SETTINGS_XML:-}" python3 "$CODIQO_ACTION_PATH/scripts/redact-logs.py" --filter \
+        || codiqo::warn "build output could not be redacted and is not shown." >&2
+}
+
+#
+# Moves a freshly unpacked tool to its final directory. Each job unpacks into a directory of its own beside
+# it, so one killed halfway leaves no partial install to reuse. Jobs that share a tool cache take turns under
+# a file lock, which the system releases with the process: the first complete install stays, since another job
+# may be running it already, and a later one is discarded. Python, because mv puts a directory inside an
+# existing one instead of failing, and flock is missing on some images. What killed jobs left goes after a day.
+#
+#   codiqo::install_unpacked <unpacked directory> <final directory> <path of its executable>
+#
+codiqo::install_unpacked() {
+    python3 -I - "$1" "$2" "$3" << 'PY'
+import fcntl, os, shutil, sys, time
+
+unpacked, final, executable = sys.argv[1:]
+parent = os.path.dirname(final)
+with open(os.path.join(parent, ".install.lock"), "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not os.access(os.path.join(final, executable), os.X_OK):
+        shutil.rmtree(final, ignore_errors=True)
+        os.rename(unpacked, final)
+    shutil.rmtree(unpacked, ignore_errors=True)
+    for name in os.listdir(parent):
+        path = os.path.join(parent, name)
+        if name.startswith(".unpack.") and os.path.isdir(path) and time.time() - os.path.getmtime(path) > 86400:
+            shutil.rmtree(path, ignore_errors=True)
+sys.exit(not os.access(os.path.join(final, executable), os.X_OK))
+PY
+}
+
+#
 # Emit the tail of a log, used on failure. Kept separate so the three failure branches in
 # run_step read the same.
 #
@@ -153,7 +197,7 @@ codiqo::tail_log() {
     codiqo::log "=========================================================="
     codiqo::log "       last $lines lines of $(basename "$log")"
     codiqo::log "=========================================================="
-    tail -n "$lines" "$log"
+    codiqo::scrub < "$log" | tail -n "$lines"
 }
 
 #
@@ -181,13 +225,25 @@ codiqo::emit_log_warnings() {
         return 0
     fi
     pattern=$(codiqo::_log_line_pattern)
-    found=$(grep -c -E "$pattern" "$log" 2>/dev/null || true)
+    # -a: one byte a test printed that is no text makes grep report "binary file matches" in place of the lines
+    found=$(grep -a -c -E "$pattern" "$log" 2>/dev/null || true)
     if [ -z "$found" ] || [ "$found" = "0" ]; then
         return 0
     fi
     codiqo::group "$(basename "$log"): $found flagged line(s) (last $limit)"
-    grep -E "$pattern" "$log" | tail -n "$limit" || true
+    codiqo::scrub < "$log" | grep -a -E "$pattern" | tail -n "$limit" || true
     codiqo::endgroup
+}
+
+#
+# The language-server version the plugin named while indexing, or nothing when the file is absent or
+# names none. sed rather than grep: a grep without a match fails its pipeline, which under
+# `set -euo pipefail` ended the calling script without a message.
+#
+codiqo::resolved_jdtls_version() {
+    if [ -f "$CODIQO_METADATA_FILE" ]; then
+        sed -n -E 's/^jdtlsVersion=([A-Za-z0-9._-]+)$/\1/p' "$CODIQO_METADATA_FILE" | tail -1
+    fi
 }
 
 #
@@ -595,16 +651,15 @@ codiqo::_mem_summary() {
 }
 
 #
-# Largest process by resident set. Picks the maximum in a single awk pass rather than
-# `sort -k2 -n -r | head -1`: `head` closes the pipe after one line, and because the
-# Actions runner leaves SIGPIPE ignored, children inherit SIG_IGN and sort reports
-# "fflush failed: 'standard output': Broken pipe" into the step log instead of dying
-# silently on the signal.
+# Largest process by resident set, read from /proc because ps differs between images: BusyBox's
+# (Alpine) prints a large size with a unit, 142m, where procps prints kilobytes. Read through cat,
+# since a process that ends during the scan is a file awk cannot open, which some awks treat as fatal.
 #
 codiqo::_top_process() {
-    ps -eo comm=,rss= 2>/dev/null |
-        awk '$NF + 0 > max { max = $NF + 0; name = $1 }
-             END { if (name != "") printf "top: %s %.1fG", name, max / 1048576 }'
+    cat /proc/[0-9]*/status 2> /dev/null |
+        awk '$1 == "Name:" { current = $2 }
+             $1 == "VmRSS:" && $2 + 0 > max { max = $2 + 0; name = current }
+             END { if (name != "") printf "top: %s %.1fG", name, max / 1048576; else printf "top n/a" }'
 }
 
 codiqo::_load_average() {
@@ -635,8 +690,59 @@ codiqo::_cpu_sample() {
     dtotal=$((total - ${CODIQO_CPU_TOTAL_PREV:-0}))
     CODIQO_CPU_BUSY_PREV="$busy"
     CODIQO_CPU_TOTAL_PREV="$total"
+    CODIQO_CPU_TOTAL_DELTA="$dtotal"
     if [ "$dtotal" -gt 0 ]; then
         CODIQO_CPU_TEXT="cpu $((dbusy * 100 / dtotal))%"
+    fi
+}
+
+#
+# Memory and CPU of the OpenCode server that the local review runs beside the build. It is never
+# the largest process, so _top_process does not show it, and while the review waits for the model
+# the log gains no lines, which leaves nothing else in the status line that names it. The commands
+# OpenCode starts (grep, git) are processes of their own and are not counted.
+#
+# Call it right after _cpu_sample: the CPU share is of the whole machine over the same interval,
+# so it compares directly with the "cpu" figure. It has one decimal because a server waiting for
+# the model uses well under 1%. Ticks are remembered per pid, since every commit's review starts a
+# server of its own, and one first seen in this interval has spent all of its ticks in it.
+#
+# Sets CODIQO_OPENCODE_TEXT, empty while no server runs, for the reason _cpu_sample sets its text.
+#
+codiqo::_opencode_sample() {
+    CODIQO_OPENCODE_TEXT=''
+    if [ ! -r /proc/stat ]; then
+        return 0
+    fi
+    local pid rss ticks prev seen='' memory=0 spent=0
+    while IFS= read -r pid; do
+        pid="${pid#/proc/}"
+        pid="${pid%/comm}"
+        # the name in parentheses may hold spaces
+        ticks=$(awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$pid/stat" 2> /dev/null) || continue
+        rss=$(awk '$1 == "VmRSS:" { print $2 }' "/proc/$pid/status" 2> /dev/null) || continue
+        #
+        # Empty when the process ended since it was listed. Only digits may reach the arithmetic below: an
+        # error there drops the caller's whole commit loop, past its `|| rc=$?`, and the step then passes.
+        #
+        case "$ticks:$rss" in
+            :* | *: | *[!0-9:]*) continue ;;
+        esac
+        prev=0
+        case "${CODIQO_OPENCODE_TICKS_PREV:-}" in
+            *" $pid:"*)
+                prev="${CODIQO_OPENCODE_TICKS_PREV#*" $pid:"}"
+                prev="${prev%% *}"
+                ;;
+        esac
+        seen="$seen $pid:$ticks "
+        memory=$((memory + rss))
+        spent=$((spent + ticks - prev))
+    done < <(grep -lx opencode /proc/[0-9]*/comm 2> /dev/null || true)
+    CODIQO_OPENCODE_TICKS_PREV="$seen"
+    if [ -n "$seen" ]; then
+        CODIQO_OPENCODE_TEXT=$(awk -v rss="$memory" -v spent="$spent" -v total="${CODIQO_CPU_TOTAL_DELTA:-0}" \
+            'BEGIN { printf "opencode %.1fG cpu %.1f%%", rss / 1048576, (total > 0 ? spent * 100 / total : 0) }')
     fi
 }
 
@@ -708,7 +814,9 @@ codiqo::heartbeat_wait() {
     CODIQO_CPU_BUSY_PREV=0
     CODIQO_CPU_TOTAL_PREV=0
     CODIQO_PROGRESS_SEEN=0
+    CODIQO_OPENCODE_TICKS_PREV=''
     codiqo::_cpu_sample
+    codiqo::_opencode_sample
 
     while kill -0 "$pid" 2> /dev/null; do
         slice=10
@@ -726,8 +834,10 @@ codiqo::heartbeat_wait() {
             lines_now=$(wc -l < "$log" | tr -d ' ')
         fi
         codiqo::_cpu_sample
-        printf '[status] %s: %ss elapsed | %s | %s | %s %s | log %s lines (+%s)\n' \
+        codiqo::_opencode_sample
+        printf '[status] %s: %ss elapsed | %s | %s%s | %s %s | log %s lines (+%s)\n' \
             "$label" "$elapsed" "$(codiqo::_mem_summary)" "$(codiqo::_top_process)" \
+            "${CODIQO_OPENCODE_TEXT:+ | $CODIQO_OPENCODE_TEXT}" \
             "$CODIQO_CPU_TEXT" "$(codiqo::_load_average)" \
             "$lines_now" "$((lines_now - lines_prev))"
         lines_prev="$lines_now"

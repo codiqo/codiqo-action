@@ -353,6 +353,156 @@ jobs:
       # Maven Central throttles busy addresses with HTTP 429 for minutes at a time, and a hosted runner
       # shares its address. A 429, a 5xx or no response is waited out; a 404 is final at once; and the
       # last status reaches setup-maven.sh, whose message must not blame maven-version for a rate limit.
+      - name: the status line shows the OpenCode server only while it runs
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp "$(command -v bash)" "$work/opencode"
+          cat > "$work/build" <<'SH'
+          sleep 3
+          "$1/opencode" -c 'while :; do :; done' & server=$!
+          sleep 5
+          kill "$server"
+          sleep 3
+          exit 3
+          SH
+          rc=0
+          CODIQO_HEARTBEAT_INTERVAL=1 bash -c '
+            set -euo pipefail
+            . scripts/lib.sh
+            bash "$1/build" "$1" 2> /dev/null &
+            codiqo::heartbeat_wait $! probe "$1/none" "$(date +%s)"' _ "$work" > "$work/log" || rc=$?
+          cat "$work/log"
+          test "$rc" = 3 || { echo "::error::the build's exit code was lost ($rc)"; exit 1; }
+          # one busy core, so a share of the machine above zero
+          grep -Eq '\| top: [^|]+ \| opencode [0-9.]+G cpu ([1-9][0-9]*\.[0-9]|0\.[1-9])% \| cpu ' "$work/log" \
+            || { echo "::error::no OpenCode segment with its CPU share"; exit 1; }
+          for line in "$(head -1 "$work/log")" "$(tail -1 "$work/log")"; do
+            case "$line" in *'| opencode '*) echo "::error::OpenCode shown while it did not run: $line"; exit 1 ;; esac
+          done
+
+      - name: configuration values reach the later steps as written
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          repo="$PWD"
+          fail() { echo "::error::$1"; exit 1; }
+          git init -q "$work/repo"
+          cd "$work/repo"
+          git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+          touch aTest
+          resolve() {
+            rm -rf "$work/w" "$work/env"
+            env -u MAVEN_OPTS CODIQO_ENV_FILE="$work/env" CODIQO_WORK_DIR="$work/w" CODIQO_LOGS_DIR="$work/logs" \
+              CODIQO_IN_VERSION=1.0 CODIQO_IN_MAVEN_VERSION=3.9.16 "$@" "$repo/scripts/resolve-config.sh" > "$work/out" 2>&1
+          }
+          resolve CODIQO_IN_MAVEN_OPTS=$'-Da=b\n-Dc=d\n' CODIQO_IN_MAVEN_ARGS='--tests *Test' || fail "the configuration was refused"
+          grep -qxF 'MAVEN_OPTS=-Da=b -Dc=d -XX:MaxRAMPercentage=50' "$work/env" || fail "maven-opts was split over lines"
+          grep -qxF '*Test' "$work/w/build-args" || fail "maven-args was expanded against the workspace"
+          for bad in CODIQO_IN_HEARTBEAT_INTERVAL=0 CODIQO_IN_HEARTBEAT_INTERVAL=30s CODIQO_IN_TAIL_LINES=all; do
+            if resolve "$bad"; then fail "$bad was accepted"; fi
+          done
+
+      - name: logs, summary and language-server version survive odd input
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          fail() { echo "::error::$1"; exit 1; }
+          printf '[WARNING] deepen the clone\n\000\377\n' > "$work/binary.log"
+          warnings="$(LC_ALL=C.UTF-8 bash -c '. scripts/lib.sh; codiqo::emit_log_warnings "$1"' _ "$work/binary.log")"
+          grep -qxF '[WARNING] deepen the clone' <<< "$warnings" || fail "a log with binary bytes hid its warnings"
+
+          version() { CODIQO_METADATA_FILE="$1" bash -c 'set -euo pipefail; . scripts/lib.sh; v=$(codiqo::resolved_jdtls_version); echo "[$v]"'; }
+          echo 'other=1' > "$work/metadata"
+          test "$(version "$work/metadata")" = '[]' || fail "metadata without a version ended the script"
+          test "$(version "$work/none")" = '[]' || fail "missing metadata ended the script"
+          echo 'jdtlsVersion=1.62.0' >> "$work/metadata"
+          test "$(version "$work/metadata")" = '[1.62.0]' || fail "the language-server version was not read"
+
+          summary() { rm -f "$work/summary"; env CODIQO_SUMMARY_FILE="$work/summary" "$@" ./scripts/summary.sh; cat "$work/summary"; }
+          grep -q 'before the commits were indexed' <<< "$(summary)" || fail "a failed index reads as nothing to do"
+          grep -q 'No commits required analysis' <<< "$(summary CODIQO_SUMMARY_MISSING=0)" || fail "an empty index is not reported"
+          grep -q 'counts above are incomplete' <<< "$(summary CODIQO_SUMMARY_MISSING=3)" || fail "an unfinished run is not reported"
+
+      - name: redaction covers the credentials inside settings.xml and JSON
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export CODIQO_IN_SETTINGS_XML="$work/settings.xml" GITLAB_CI=true CI_PROJECT_DIR="$work"
+          mkdir -p "$work/.codiqo/logs"
+          cat > "$work/settings.xml" <<'XML'
+          <settings><!-- the <password> comes from CI --><servers>
+            <server><password xml:space="preserve">attr-secret-1</password></server>
+            <server><configuration><httpConfiguration><all><headers><property><value>wagon-header-1</value></property></headers></all></httpConfiguration></configuration></server>
+            <server><username>robot</username><password>pass&amp;word-one</password></server>
+            <server><username>robot</username><password>${env.PLACEHOLDER}</password></server>
+            <server><username>${env.REG_USER}</username><password>${env.REG_TOKEN}</password></server>
+            <server><username>robot</username><password><![CDATA[cd&ata<pass-1]]></password></server>
+            <server><configuration><httpHeaders><property><name>Authorization</name><value>Bearer tok-abcdefgh</value></property></httpHeaders></configuration></server>
+            <server><configuration><httpHeaders><property><name>X</name><value>header-token-two</value></property></httpHeaders></configuration></server>
+          </servers><profiles><profile><properties><gpg.passphrase>sign-me!please@1</gpg.passphrase></properties></profile></profiles></settings>
+          XML
+          # shellcheck disable=SC2016,SC2028 # Maven's placeholder and JSON's backslashes, both meant literally
+          {
+            echo 'plain pass&word-one escaped pass&amp;word-one header header-token-two'
+            echo "basic $(printf 'robot:pass&word-one' | base64)"
+            echo '{"output":"quo\"ted-three"} kept ${env.PLACEHOLDER} robot'
+            echo 'nested quo\\\"ted-three merged cd&amp;ata&lt;pass-1 url https://robot:cd%26ata%3Cpass-1@host token tok-abcdefgh'
+            echo "basic $(printf 'bob:registry-token' | base64)"
+            echo 'attr-secret-1 wagon-header-1 sign-me!please@1 https://x:sign-me!please%401@h trimmed registry-token.'
+          } > "$work/.codiqo/logs/a.log"
+          # `finish` is the after_script of a cancelled GitLab job, where settings.xml is still a file's path
+          export REG_USER=bob REG_TOKEN=$'registry-token\n'
+          THIRD='quo"ted-three' CODIQO_REDACT_ENV_NAMES=THIRD ./scripts/run.sh finish
+          cat "$work/.codiqo/logs/a.log"
+          diff - "$work/.codiqo/logs/a.log" <<'LOG'
+          plain *** escaped *** header ***
+          basic ***
+          {"output":"***"} kept ${env.PLACEHOLDER} robot
+          nested *** merged *** url https://robot:***@host token ***
+          basic ***
+          *** *** *** https://x:***@h trimmed ***.
+          LOG
+          # lines echoed to the live GitLab log, whose File variable run.sh has replaced by its content
+          echo '[ERROR] login with tok-abcdefgh' > "$work/live.log"
+          # shellcheck disable=SC2016 # expanded by the inner bash
+          live="$(CODIQO_IN_SETTINGS_XML="$(cat "$work/settings.xml")" bash -c '. scripts/lib.sh; codiqo::tail_log "$1"; codiqo::emit_log_warnings "$1"' _ "$work/live.log")"
+          echo "$live"
+          test "$(grep -cxF '[ERROR] login with ***' <<< "$live")" = 2 || { echo "::error::the live log shows a credential"; exit 1; }
+          # a cut through a secret of several lines, and a redaction that cannot run
+          printf 'key-line-1\nkey-line-2\nkey-line-3\n' > "$work/key.log"
+          cut="$(KEY="$(cat "$work/key.log")" CODIQO_REDACT_ENV_NAMES=KEY bash -c '. scripts/lib.sh; codiqo::tail_log "$1" 2' _ "$work/key.log")"
+          case "$cut" in *key-line*) echo "::error::part of a multi-line secret was shown"; exit 1 ;; esac
+          mkdir "$work/bin"; printf '#!/bin/sh\nexit 1\n' > "$work/bin/python3"; chmod +x "$work/bin/python3"
+          seq 1 60000 > "$work/long.log"
+          PATH="$work/bin:$PATH" bash -c 'set -euo pipefail; . scripts/lib.sh; codiqo::tail_log "$1" 60000' _ "$work/long.log" > "$work/withheld" 2>&1 \
+            || { echo "::error::a failed redaction ended the step"; exit 1; }
+          if grep -qx 59999 "$work/withheld"; then echo "::error::unredacted output was shown"; exit 1; fi
+          # GitHub is told each password, since it masks settings-xml only as a whole
+          masks="$(CODIQO_SETTINGS_XML="$(cat "$work/settings.xml")" python3 scripts/redact-logs.py --masks)"
+          grep -qxF '::add-mask::cd&ata<pass-1' <<< "$masks" || { echo "::error::a password is not masked"; exit 1; }
+          # a run that fails at its first step still writes its summary before the redaction
+          mkdir "$work/not-a-repo"
+          (cd "$work/not-a-repo" && CODIQO_API_KEY=secret-key-1 CODIQO_IN_VERSION=secret-key-1 "$GITHUB_WORKSPACE/scripts/run.sh" > "$work/run.out" 2>&1) || true
+          # shellcheck disable=SC2016 # the backticks are Markdown
+          grep -qF '| Plugin | `***` |' "$work/.codiqo/logs/summary.md" || { cat "$work/run.out"; echo "::error::the summary was not redacted"; exit 1; }
+
+      - name: an install keeps another job's complete copy
+        run: |
+          set -euo pipefail
+          . scripts/lib.sh
+          work="$(mktemp -d)"
+          unpack() { mkdir -p "$work/.unpack.$1/bin"; echo "$1" > "$work/.unpack.$1/bin/tool"; chmod +x "$work/.unpack.$1/bin/tool"; }
+          mkdir -p "$work/tool/half"
+          for job in one two; do
+            unpack "$job"
+            codiqo::install_unpacked "$work/.unpack.$job" "$work/tool" bin/tool
+          done
+          test "$(cat "$work/tool/bin/tool")" = one
+          test -z "$(find "$work" -name half -o -name '.unpack.*')"
+          mkdir "$work/.unpack.empty"
+          if codiqo::install_unpacked "$work/.unpack.empty" "$work/other" bin/tool; then echo "::error::an archive without the tool was accepted"; exit 1; fi
+
       - name: downloads wait out a rate limit but not a missing file
         run: |
           set -euo pipefail

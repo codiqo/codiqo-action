@@ -57,8 +57,12 @@ else
         codiqo::die "SHA-256 mismatch for $name.tar.gz: expected ${expected:-nothing}, got $actual."
     fi
 
-    tar -xzf "$download_dir/$name.tar.gz" -C "$install_root"
+    unpacked=$(mktemp -d "$install_root/.unpack.XXXXXX")
+    chmod 755 "$unpacked"
+    tar -xzf "$download_dir/$name.tar.gz" -C "$unpacked" --strip-components=1
     rm -rf "$download_dir"
+    codiqo::install_unpacked "$unpacked" "$node_home" bin/npm \
+        || codiqo::die "the Node.js $version archive did not contain bin/npm, or could not be moved to $node_home."
     codiqo::log "installed Node.js $version to $node_home."
 fi
 

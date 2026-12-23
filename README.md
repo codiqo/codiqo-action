@@ -535,7 +535,8 @@ understated blast radius, because the language server silently ended up with no 
 
 Every Maven invocation writes to its own file under `${{ runner.temp }}/step-logs/`, uploaded as
 an artifact. A status line prints on a heartbeat so a long job stays visibly alive, and warning and
-error lines are echoed back into the live log. During a commit build each module (a Maven
+error lines are echoed back into the live log. While the local review runs, that line also shows the
+memory and CPU of the OpenCode server, for example `opencode 0.6G cpu 0.4%`. During a commit build each module (a Maven
 reactor module or a Gradle project) is also logged as it starts and finishes, for example
 `[module] 319/448 SUCCESS jetty-ee9-servlets in 1m42s`, and so is each analysis stage after it,
 for example `[stage] cpd finished in 3m10s (peak heap 5 GB/8 GB)`. Both come from
@@ -546,6 +547,11 @@ List any sensitive environment variable in `redact-env-names` and the action scr
 base64 form, and its `user:value` Basic-auth form before upload. `api-key` and `settings-xml` are
 always scrubbed. Commit author identity is excluded by default; set `log-commit-authors: true` if
 you want it.
+
+Every password, passphrase, token, secret and HTTP header value inside `settings-xml` is scrubbed on
+its own as well, and masked in the live log. Values shorter than eight characters are not. On GitLab, a
+variable exported in `before_script` is not visible to the redaction of a cancelled job; define it as a
+CI/CD variable instead.
 
 ## Troubleshooting
 
