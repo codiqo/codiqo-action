@@ -141,9 +141,10 @@ codiqo::read_lines_into() {
 }
 
 #
-# Copies build output to the live log without the job's secrets. GitHub masks its own log. GitLab masks
-# only the values of masked variables, not a password inside the settings.xml of a File variable. When
-# the redaction cannot run, the text is withheld.
+# Copies build output to the live log without the job's secrets. GitHub masks its own log, the passwords
+# inside settings-xml included (prepare-maven.sh). GitLab masks only the values of masked variables, not a
+# password inside the settings.xml of a File variable. When the redaction cannot run, the text is withheld.
+# Give it a whole log and cut the result: a secret of several lines is not recognised once it is cut.
 #
 codiqo::scrub() {
     if ! codiqo::on_gitlab; then
@@ -151,27 +152,36 @@ codiqo::scrub() {
         return 0
     fi
     CODIQO_SETTINGS_XML="${CODIQO_IN_SETTINGS_XML:-}" python3 "$CODIQO_ACTION_PATH/scripts/redact-logs.py" --filter \
-        || codiqo::warn "these lines could not be redacted and are not shown."
+        || codiqo::warn "build output could not be redacted and is not shown." >&2
 }
 
 #
 # Moves a freshly unpacked tool to its final directory. Each job unpacks into a directory of its own beside
-# it, so one killed halfway leaves no partial install to reuse, and jobs that share a tool cache never
-# remove or overwrite each other's: the first complete install stays, and a later one is discarded.
+# it, so one killed halfway leaves no partial install to reuse. Jobs that share a tool cache take turns under
+# a file lock, which the system releases with the process: the first complete install stays, since another job
+# may be running it already, and a later one is discarded. Python, because mv puts a directory inside an
+# existing one instead of failing, and flock is missing on some images. What killed jobs left goes after a day.
 #
 #   codiqo::install_unpacked <unpacked directory> <final directory> <path of its executable>
 #
 codiqo::install_unpacked() {
-    local unpacked="$1" final="$2" executable="$3"
-    if [ ! -x "$final/$executable" ]; then
-        rm -rf "$final"
-        mv "$unpacked" "$final" 2> /dev/null || true
-    fi
-    # mv puts it inside a final directory that another job created in between
-    rm -rf "$unpacked" "${final:?}/$(basename "$unpacked")"
-    # what killed jobs left; a day is longer than any unpacking takes
-    find "$(dirname "$final")" -mindepth 1 -maxdepth 1 -type d -name '.unpack.*' -mmin +1440 -exec rm -rf {} + 2> /dev/null || true
-    [ -x "$final/$executable" ]
+    python3 -I - "$1" "$2" "$3" << 'PY'
+import fcntl, os, shutil, sys, time
+
+unpacked, final, executable = sys.argv[1:]
+parent = os.path.dirname(final)
+with open(os.path.join(parent, ".install.lock"), "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not os.access(os.path.join(final, executable), os.X_OK):
+        shutil.rmtree(final, ignore_errors=True)
+        os.rename(unpacked, final)
+    shutil.rmtree(unpacked, ignore_errors=True)
+    for name in os.listdir(parent):
+        path = os.path.join(parent, name)
+        if name.startswith(".unpack.") and os.path.isdir(path) and time.time() - os.path.getmtime(path) > 86400:
+            shutil.rmtree(path, ignore_errors=True)
+sys.exit(not os.access(os.path.join(final, executable), os.X_OK))
+PY
 }
 
 #
@@ -187,7 +197,7 @@ codiqo::tail_log() {
     codiqo::log "=========================================================="
     codiqo::log "       last $lines lines of $(basename "$log")"
     codiqo::log "=========================================================="
-    tail -n "$lines" "$log" | codiqo::scrub
+    codiqo::scrub < "$log" | tail -n "$lines"
 }
 
 #
@@ -221,7 +231,7 @@ codiqo::emit_log_warnings() {
         return 0
     fi
     codiqo::group "$(basename "$log"): $found flagged line(s) (last $limit)"
-    grep -a -E "$pattern" "$log" | tail -n "$limit" | codiqo::scrub || true
+    codiqo::scrub < "$log" | grep -a -E "$pattern" | tail -n "$limit" || true
     codiqo::endgroup
 }
 

@@ -431,14 +431,16 @@ jobs:
           export CODIQO_IN_SETTINGS_XML="$work/settings.xml" GITLAB_CI=true CI_PROJECT_DIR="$work"
           mkdir -p "$work/.codiqo/logs"
           cat > "$work/settings.xml" <<'XML'
-          <settings><servers>
+          <settings><!-- the <password> comes from CI --><servers>
+            <server><password xml:space="preserve">attr-secret-1</password></server>
+            <server><configuration><httpConfiguration><all><headers><property><value>wagon-header-1</value></property></headers></all></httpConfiguration></configuration></server>
             <server><username>robot</username><password>pass&amp;word-one</password></server>
             <server><username>robot</username><password>${env.PLACEHOLDER}</password></server>
             <server><username>${env.REG_USER}</username><password>${env.REG_TOKEN}</password></server>
             <server><username>robot</username><password><![CDATA[cd&ata<pass-1]]></password></server>
             <server><configuration><httpHeaders><property><name>Authorization</name><value>Bearer tok-abcdefgh</value></property></httpHeaders></configuration></server>
             <server><configuration><httpHeaders><property><name>X</name><value>header-token-two</value></property></httpHeaders></configuration></server>
-          </servers></settings>
+          </servers><profiles><profile><properties><gpg.passphrase>sign-me!please@1</gpg.passphrase></properties></profile></profiles></settings>
           XML
           # shellcheck disable=SC2016,SC2028 # Maven's placeholder and JSON's backslashes, both meant literally
           {
@@ -447,9 +449,10 @@ jobs:
             echo '{"output":"quo\"ted-three"} kept ${env.PLACEHOLDER} robot'
             echo 'nested quo\\\"ted-three merged cd&amp;ata&lt;pass-1 url https://robot:cd%26ata%3Cpass-1@host token tok-abcdefgh'
             echo "basic $(printf 'bob:registry-token' | base64)"
+            echo 'attr-secret-1 wagon-header-1 sign-me!please@1 https://x:sign-me!please%401@h trimmed registry-token.'
           } > "$work/.codiqo/logs/a.log"
           # `finish` is the after_script of a cancelled GitLab job, where settings.xml is still a file's path
-          export REG_USER=bob REG_TOKEN=registry-token
+          export REG_USER=bob REG_TOKEN=$'registry-token\n'
           THIRD='quo"ted-three' CODIQO_REDACT_ENV_NAMES=THIRD ./scripts/run.sh finish
           cat "$work/.codiqo/logs/a.log"
           diff - "$work/.codiqo/logs/a.log" <<'LOG'
@@ -458,6 +461,7 @@ jobs:
           {"output":"***"} kept ${env.PLACEHOLDER} robot
           nested *** merged *** url https://robot:***@host token ***
           basic ***
+          *** *** *** https://x:***@h trimmed ***.
           LOG
           # lines echoed to the live GitLab log, whose File variable run.sh has replaced by its content
           echo '[ERROR] login with tok-abcdefgh' > "$work/live.log"
@@ -465,6 +469,18 @@ jobs:
           live="$(CODIQO_IN_SETTINGS_XML="$(cat "$work/settings.xml")" bash -c '. scripts/lib.sh; codiqo::tail_log "$1"; codiqo::emit_log_warnings "$1"' _ "$work/live.log")"
           echo "$live"
           test "$(grep -cxF '[ERROR] login with ***' <<< "$live")" = 2 || { echo "::error::the live log shows a credential"; exit 1; }
+          # a cut through a secret of several lines, and a redaction that cannot run
+          printf 'key-line-1\nkey-line-2\nkey-line-3\n' > "$work/key.log"
+          cut="$(KEY="$(cat "$work/key.log")" CODIQO_REDACT_ENV_NAMES=KEY bash -c '. scripts/lib.sh; codiqo::tail_log "$1" 2' _ "$work/key.log")"
+          case "$cut" in *key-line*) echo "::error::part of a multi-line secret was shown"; exit 1 ;; esac
+          mkdir "$work/bin"; printf '#!/bin/sh\nexit 1\n' > "$work/bin/python3"; chmod +x "$work/bin/python3"
+          seq 1 60000 > "$work/long.log"
+          PATH="$work/bin:$PATH" bash -c 'set -euo pipefail; . scripts/lib.sh; codiqo::tail_log "$1" 60000' _ "$work/long.log" > "$work/withheld" 2>&1 \
+            || { echo "::error::a failed redaction ended the step"; exit 1; }
+          if grep -qx 59999 "$work/withheld"; then echo "::error::unredacted output was shown"; exit 1; fi
+          # GitHub is told each password, since it masks settings-xml only as a whole
+          masks="$(CODIQO_SETTINGS_XML="$(cat "$work/settings.xml")" python3 scripts/redact-logs.py --masks)"
+          grep -qxF '::add-mask::cd&ata<pass-1' <<< "$masks" || { echo "::error::a password is not masked"; exit 1; }
           # a run that fails at its first step still writes its summary before the redaction
           mkdir "$work/not-a-repo"
           (cd "$work/not-a-repo" && CODIQO_API_KEY=secret-key-1 CODIQO_IN_VERSION=secret-key-1 "$GITHUB_WORKSPACE/scripts/run.sh" > "$work/run.out" 2>&1) || true
