@@ -635,8 +635,49 @@ codiqo::_cpu_sample() {
     dtotal=$((total - ${CODIQO_CPU_TOTAL_PREV:-0}))
     CODIQO_CPU_BUSY_PREV="$busy"
     CODIQO_CPU_TOTAL_PREV="$total"
+    CODIQO_CPU_TOTAL_DELTA="$dtotal"
     if [ "$dtotal" -gt 0 ]; then
         CODIQO_CPU_TEXT="cpu $((dbusy * 100 / dtotal))%"
+    fi
+}
+
+#
+# Memory and CPU of the OpenCode server that the local review runs beside the build. It is never
+# the largest process, so _top_process does not show it, and while the review waits for the model
+# the log gains no lines, which leaves nothing else in the status line that names it. The commands
+# OpenCode starts (grep, git) are processes of their own and are not counted.
+#
+# Call it right after _cpu_sample: the CPU share is of the whole machine over the same interval,
+# so it compares directly with the "cpu" figure. It has one decimal because a server waiting for
+# the model uses well under 1%. Ticks are remembered per pid, since every commit's review starts a
+# server of its own, and one first seen in this interval has spent all of its ticks in it.
+#
+# Sets CODIQO_OPENCODE_TEXT, empty while no server runs, for the reason _cpu_sample sets its text.
+#
+codiqo::_opencode_sample() {
+    CODIQO_OPENCODE_TEXT=''
+    if [ ! -r /proc/stat ]; then
+        return 0
+    fi
+    local pid rss ticks prev seen='' memory=0 spent=0
+    while read -r pid rss; do
+        # the process may have ended since ps listed it; the name in parentheses may hold spaces
+        ticks=$(awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$pid/stat" 2> /dev/null) || continue
+        prev=0
+        case "${CODIQO_OPENCODE_TICKS_PREV:-}" in
+            *" $pid:"*)
+                prev="${CODIQO_OPENCODE_TICKS_PREV#*" $pid:"}"
+                prev="${prev%% *}"
+                ;;
+        esac
+        seen="$seen $pid:$ticks "
+        memory=$((memory + rss))
+        spent=$((spent + ticks - prev))
+    done < <(ps -eo pid=,rss=,comm= 2> /dev/null | awk '$3 == "opencode" { print $1, $2 }')
+    CODIQO_OPENCODE_TICKS_PREV="$seen"
+    if [ -n "$seen" ]; then
+        CODIQO_OPENCODE_TEXT=$(awk -v rss="$memory" -v spent="$spent" -v total="${CODIQO_CPU_TOTAL_DELTA:-0}" \
+            'BEGIN { printf "opencode %.1fG cpu %.1f%%", rss / 1048576, (total > 0 ? spent * 100 / total : 0) }')
     fi
 }
 
@@ -708,7 +749,9 @@ codiqo::heartbeat_wait() {
     CODIQO_CPU_BUSY_PREV=0
     CODIQO_CPU_TOTAL_PREV=0
     CODIQO_PROGRESS_SEEN=0
+    CODIQO_OPENCODE_TICKS_PREV=''
     codiqo::_cpu_sample
+    codiqo::_opencode_sample
 
     while kill -0 "$pid" 2> /dev/null; do
         slice=10
@@ -726,8 +769,10 @@ codiqo::heartbeat_wait() {
             lines_now=$(wc -l < "$log" | tr -d ' ')
         fi
         codiqo::_cpu_sample
-        printf '[status] %s: %ss elapsed | %s | %s | %s %s | log %s lines (+%s)\n' \
+        codiqo::_opencode_sample
+        printf '[status] %s: %ss elapsed | %s | %s%s | %s %s | log %s lines (+%s)\n' \
             "$label" "$elapsed" "$(codiqo::_mem_summary)" "$(codiqo::_top_process)" \
+            "${CODIQO_OPENCODE_TEXT:+ | $CODIQO_OPENCODE_TEXT}" \
             "$CODIQO_CPU_TEXT" "$(codiqo::_load_average)" \
             "$lines_now" "$((lines_now - lines_prev))"
         lines_prev="$lines_now"
