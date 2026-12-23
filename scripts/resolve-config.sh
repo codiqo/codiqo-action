@@ -106,7 +106,8 @@ esac
 # deadline is the review's limit plus a margin: an empty per-commit-timeout takes it silently, and a
 # smaller explicit value is raised to it with a warning. The plugin's review default is 150 minutes
 # since its coordinator may take 128 steps and its reviewers 256; some caller workflows still pass 1h,
-# so the floor has to live here. The margin holds the follow-ups, one answer turn each.
+# so the floor has to live here. The margin holds the follow-ups: one answer turn for the
+# labelling and, for each 200 static-analysis findings, one round of triage turns that run together.
 #
 REVIEW_PLUGIN_DEFAULT_MINUTES=150
 REVIEW_MARGIN_MINUTES=30

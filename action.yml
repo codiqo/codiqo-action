@@ -407,7 +407,7 @@ inputs:
     required: false
     default: '7'
   redact-env-names:
-    description: 'Newline or comma separated names of environment variables whose values must be scrubbed from the logs before upload. GitHub masks secrets in the live log only; artifact bytes are uploaded verbatim. Set those variables at job level so this action can see them.'
+    description: 'Newline or comma separated names of environment variables whose values must be scrubbed from the logs before upload, and from what the local review sends to its model and to Codiqo. The review''s agents do not inherit those variables. GitHub masks secrets in the live log only; artifact bytes are uploaded verbatim. Set those variables at job level so this action can see them.'
     required: false
     default: ''
   log-commit-authors:
@@ -651,6 +651,8 @@ runs:
       run: "$GITHUB_ACTION_PATH/scripts/submit-analyses.sh"
       env:
         CODIQO_API_KEY: ${{ inputs.api-key }}
+        # the plugin sends the review's requests, its trace and a halt before the step below redacts the logs
+        CODIQO_REDACT_ENV_NAMES: ${{ inputs.redact-env-names }}
         CODIQO_IN_ANALYSIS_MAX_HEAP: ${{ inputs.analysis-max-heap }}
         CODIQO_IN_VERSION: ${{ inputs.codiqo-version }}
         CODIQO_IN_API_URL: ${{ inputs.api-url }}

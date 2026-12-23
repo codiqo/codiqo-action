@@ -295,7 +295,7 @@ spec:
       description: "How many log lines to echo when a step fails."
       default: "400"
     redact-env-names:
-      description: "Newline or comma separated names of environment variables whose values must be scrubbed from the logs before upload. GitHub masks secrets in the live log only; artifact bytes are uploaded verbatim. Set those variables at job level so this action can see them."
+      description: "Newline or comma separated names of environment variables whose values must be scrubbed from the logs before upload, and from what the local review sends to its model and to Codiqo. The review's agents do not inherit those variables. GitHub masks secrets in the live log only; artifact bytes are uploaded verbatim. Set those variables at job level so this action can see them."
       default: ""
     log-commit-authors:
       description: "Include commit author names and emails in the log. Off by default because the logs are uploaded as an artifact."
