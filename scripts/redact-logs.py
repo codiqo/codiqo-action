@@ -11,6 +11,8 @@ one of them, hardly ever the whole file. Values are replaced byte-wise, longest 
 Base64 forms are covered because HTTP Basic auth traces carry the credential encoded, and JSON
 forms because the review trace is JSON, which escapes quotes and backslashes.
 
+With --filter it scrubs standard input to standard output instead, for lines echoed to a live log.
+
 Best-effort by design: the caller ignores a non-zero exit and warns instead, because losing
 the log artifact would cost more than it saves.
 """
@@ -22,6 +24,8 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import quote
+from xml.sax.saxutils import escape
 
 ALWAYS = ("CODIQO_API_KEY", "CODIQO_SETTINGS_XML")
 MIN_LENGTH = 8
@@ -46,6 +50,22 @@ def secret_names() -> list[str]:
     return names
 
 
+def settings_xml() -> bytes:
+    return os.environb.get(b"CODIQO_SETTINGS_XML", b"")
+
+
+def settings_values(raw: bytes) -> list[bytes]:
+    """An element's text as the file spells it, and as Maven reads it: unwrapped, unescaped and with
+    every ${env.NAME} filled in. A placeholder with no value here is no secret and yields nothing."""
+    raw = raw.strip()
+    cdata = re.fullmatch(rb"<!\[CDATA\[(.*)\]\]>", raw, re.S)
+    text = cdata[1] if cdata else os.fsencode(html.unescape(os.fsdecode(raw)))
+    read = re.sub(rb"\$\{env\.([^}]+)\}", lambda match: os.environb.get(match[1], match[0]), text)
+    if re.fullmatch(rb"\$\{[^}]*\}", read):
+        return []
+    return [read] if read != text else [read, raw]
+
+
 def basic_auth_users() -> list[bytes]:
     """Usernames that could precede a secret in a Basic-auth header.
 
@@ -53,29 +73,29 @@ def basic_auth_users() -> list[bytes]:
     hardcoded list: that covers whatever registry the caller actually uses, and keeps this
     script free of any one provider's conventions.
     """
-    settings = os.environb.get(b"CODIQO_SETTINGS_XML", b"")
-    if not settings:
-        return []
-    found = re.findall(rb"<username>\s*(.*?)\s*</username>", settings, re.S)
-    return [name for name in dict.fromkeys(found) if name]
+    found = re.findall(rb"<username>(.*?)</username>", settings_xml(), re.S)
+    return [name for name in dict.fromkeys(value for raw in found for value in settings_values(raw)) if name]
 
 
 def settings_secrets() -> list[bytes]:
-    """The credentials written out in the settings.xml, as the file spells them and unescaped."""
-    settings = os.environb.get(b"CODIQO_SETTINGS_XML", b"")
-    found = [match[1] for match in re.findall(rb"<(password|passphrase)>(.*?)</\1>", settings, re.S)]
-    for headers in re.findall(rb"<httpHeaders>(.*?)</httpHeaders>", settings, re.S):
-        found += re.findall(rb"<value>(.*?)</value>", headers, re.S)
+    """The credentials the settings.xml holds."""
     out = []
-    for raw in found:
-        raw = raw.strip()
-        cdata = re.fullmatch(rb"<!\[CDATA\[(.*)\]\]>", raw, re.S)
-        if cdata:
-            out.append(cdata[1])
-        # ${env.NAME} is a placeholder Maven fills in; the value itself is not in the file
-        elif not re.fullmatch(rb"\$\{[^}]*\}", raw):
-            out += [raw, os.fsencode(html.unescape(os.fsdecode(raw)))]
+    for match in re.findall(rb"<(password|passphrase)>(.*?)</\1>", settings_xml(), re.S):
+        out += settings_values(match[1])
+    for headers in re.findall(rb"<httpHeaders>(.*?)</httpHeaders>", settings_xml(), re.S):
+        for raw in re.findall(rb"<value>(.*?)</value>", headers, re.S):
+            for value in settings_values(raw):
+                out.append(value)
+                # "Bearer <token>": a tool may print the token without its scheme
+                scheme = re.fullmatch(rb"[A-Za-z][A-Za-z0-9_-]*\s+(\S+)", value)
+                if scheme:
+                    out.append(scheme[1])
     return out
+
+
+def json_escaped(value: bytes) -> list[bytes]:
+    text = os.fsdecode(value)
+    return [os.fsencode(json.dumps(text, ensure_ascii=ascii_only)[1:-1]) for ascii_only in (False, True)]
 
 
 def variants(value: bytes, users: list[bytes]) -> list[bytes]:
@@ -83,8 +103,12 @@ def variants(value: bytes, users: list[bytes]) -> list[bytes]:
     out = [value]
     if b"\n" in value:
         out.append(value.replace(b"\n", b"\r\n"))
-    text = os.fsdecode(value)
-    out += [os.fsencode(json.dumps(text, ensure_ascii=ascii_only)[1:-1]) for ascii_only in (False, True)]
+    # as inject-plugin-repository.py writes it to settings.xml, and as a URL carries it
+    out.append(os.fsencode(escape(os.fsdecode(value))))
+    out.append(quote(value, safe="").encode())
+    # twice for JSON that a tool printed and the trace, itself JSON, quotes
+    for once in json_escaped(value):
+        out += [once, *json_escaped(once)]
     out.append(base64.b64encode(value))
     # Maven and wagon log Basic auth as base64("user:secret"), so the raw value alone is not
     # enough to catch a leaked credential.
@@ -108,7 +132,17 @@ def collect() -> list[bytes]:
     return needles
 
 
+def scrub(data: bytes, needles: list[bytes]) -> bytes:
+    for needle in needles:
+        data = data.replace(needle, PLACEHOLDER)
+    return data
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--filter"]:
+        sys.stdout.buffer.write(scrub(sys.stdin.buffer.read(), collect()))
+        return 0
+
     logs_dir = Path(os.environ.get("CODIQO_LOGS_DIR", ""))
     if not logs_dir.is_dir():
         print(f"no log directory at {logs_dir}; nothing to redact")
@@ -131,13 +165,10 @@ def main() -> int:
         except OSError as err:
             warn(f"could not read {path.name}: {err}")
             continue
-        original = data
-        for needle in needles:
-            if needle in data:
-                data = data.replace(needle, PLACEHOLDER)
-        if data != original:
+        clean = scrub(data, needles)
+        if clean != data:
             try:
-                path.write_bytes(data)
+                path.write_bytes(clean)
                 scrubbed += 1
             except OSError as err:
                 warn(f"could not rewrite {path.name}: {err}")

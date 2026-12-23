@@ -434,23 +434,58 @@ jobs:
           <settings><servers>
             <server><username>robot</username><password>pass&amp;word-one</password></server>
             <server><username>robot</username><password>${env.PLACEHOLDER}</password></server>
+            <server><username>${env.REG_USER}</username><password>${env.REG_TOKEN}</password></server>
+            <server><username>robot</username><password><![CDATA[cd&ata<pass-1]]></password></server>
+            <server><configuration><httpHeaders><property><name>Authorization</name><value>Bearer tok-abcdefgh</value></property></httpHeaders></configuration></server>
             <server><configuration><httpHeaders><property><name>X</name><value>header-token-two</value></property></httpHeaders></configuration></server>
           </servers></settings>
           XML
-          # shellcheck disable=SC2016 # Maven's placeholder, which nothing here expands
+          # shellcheck disable=SC2016,SC2028 # Maven's placeholder and JSON's backslashes, both meant literally
           {
             echo 'plain pass&word-one escaped pass&amp;word-one header header-token-two'
             echo "basic $(printf 'robot:pass&word-one' | base64)"
             echo '{"output":"quo\"ted-three"} kept ${env.PLACEHOLDER} robot'
+            echo 'nested quo\\\"ted-three merged cd&amp;ata&lt;pass-1 url https://robot:cd%26ata%3Cpass-1@host token tok-abcdefgh'
+            echo "basic $(printf 'bob:registry-token' | base64)"
           } > "$work/.codiqo/logs/a.log"
           # `finish` is the after_script of a cancelled GitLab job, where settings.xml is still a file's path
+          export REG_USER=bob REG_TOKEN=registry-token
           THIRD='quo"ted-three' CODIQO_REDACT_ENV_NAMES=THIRD ./scripts/run.sh finish
           cat "$work/.codiqo/logs/a.log"
           diff - "$work/.codiqo/logs/a.log" <<'LOG'
           plain *** escaped *** header ***
           basic ***
           {"output":"***"} kept ${env.PLACEHOLDER} robot
+          nested *** merged *** url https://robot:***@host token ***
+          basic ***
           LOG
+          # lines echoed to the live GitLab log, whose File variable run.sh has replaced by its content
+          echo '[ERROR] login with tok-abcdefgh' > "$work/live.log"
+          # shellcheck disable=SC2016 # expanded by the inner bash
+          live="$(CODIQO_IN_SETTINGS_XML="$(cat "$work/settings.xml")" bash -c '. scripts/lib.sh; codiqo::tail_log "$1"; codiqo::emit_log_warnings "$1"' _ "$work/live.log")"
+          echo "$live"
+          test "$(grep -cxF '[ERROR] login with ***' <<< "$live")" = 2 || { echo "::error::the live log shows a credential"; exit 1; }
+          # a run that fails at its first step still writes its summary before the redaction
+          mkdir "$work/not-a-repo"
+          (cd "$work/not-a-repo" && CODIQO_API_KEY=secret-key-1 CODIQO_IN_VERSION=secret-key-1 "$GITHUB_WORKSPACE/scripts/run.sh" > "$work/run.out" 2>&1) || true
+          # shellcheck disable=SC2016 # the backticks are Markdown
+          grep -qF '| Plugin | `***` |' "$work/.codiqo/logs/summary.md" || { cat "$work/run.out"; echo "::error::the summary was not redacted"; exit 1; }
+
+      - name: an install keeps another job's complete copy
+        run: |
+          set -euo pipefail
+          . scripts/lib.sh
+          work="$(mktemp -d)"
+          unpack() { mkdir -p "$work/.unpack.$1/bin"; echo "$1" > "$work/.unpack.$1/bin/tool"; chmod +x "$work/.unpack.$1/bin/tool"; }
+          mkdir -p "$work/tool/half"
+          for job in one two; do
+            unpack "$job"
+            codiqo::install_unpacked "$work/.unpack.$job" "$work/tool" bin/tool
+          done
+          test "$(cat "$work/tool/bin/tool")" = one
+          test -z "$(find "$work" -name half -o -name '.unpack.*')"
+          mkdir "$work/.unpack.empty"
+          if codiqo::install_unpacked "$work/.unpack.empty" "$work/other" bin/tool; then echo "::error::an archive without the tool was accepted"; exit 1; fi
 
       - name: downloads wait out a rate limit but not a missing file
         run: |

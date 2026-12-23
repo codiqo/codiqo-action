@@ -130,10 +130,6 @@ codiqo::finish() {
     local rc="$1"
     trap - EXIT
     set +e
-    codiqo::log ""
-    codiqo::log "--- Redact secrets from the logs"
-    codiqo::redact
-
     CODIQO_SUMMARY_MISSING="$(codiqo::step_output missing-count)" \
         CODIQO_SUMMARY_ANALYSED="$(codiqo::step_output analysed-count)" \
         CODIQO_SUMMARY_FAILED="$(codiqo::step_output failed-count)" \
@@ -141,6 +137,11 @@ codiqo::finish() {
         CODIQO_SUMMARY_ABORT="$(codiqo::step_output abort-reason)" \
         CODIQO_IN_LOG_ARTIFACT_NAME="${CODIQO_IN_LOG_ARTIFACT_NAME:-job artifacts}" \
         "$here/summary.sh"
+
+    # after the summary, which quotes the abort reason and is one of the files in the artifact
+    codiqo::log ""
+    codiqo::log "--- Redact secrets from the logs"
+    codiqo::redact
     if [ -s "$CODIQO_SUMMARY_FILE" ]; then
         codiqo::group "Codiqo analysis summary"
         cat "$CODIQO_SUMMARY_FILE"

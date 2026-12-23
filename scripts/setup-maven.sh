@@ -70,15 +70,12 @@ else
         codiqo::die "SHA-512 mismatch for $archive: expected $expected, got $actual."
     fi
 
-    # unpacked beside its final name, so a job killed halfway leaves no partial install for the next to reuse
-    rm -rf "$maven_home.partial" "$maven_home"
-    mkdir -p "$maven_home.partial"
-    tar -xzf "$download_dir/$archive" -C "$maven_home.partial" --strip-components=1
+    unpacked=$(mktemp -d "$install_root/.unpack.XXXXXX")
+    chmod 755 "$unpacked"
+    tar -xzf "$download_dir/$archive" -C "$unpacked" --strip-components=1
     rm -rf "$download_dir"
-    if [ ! -x "$maven_home.partial/bin/mvn" ]; then
-        codiqo::die "the Maven $version archive did not contain bin/mvn."
-    fi
-    mv "$maven_home.partial" "$maven_home"
+    codiqo::install_unpacked "$unpacked" "$maven_home" bin/mvn \
+        || codiqo::die "the Maven $version archive did not contain bin/mvn, or could not be moved to $maven_home."
     codiqo::log "installed Maven $version to $maven_home."
 fi
 

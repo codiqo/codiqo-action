@@ -141,6 +141,40 @@ codiqo::read_lines_into() {
 }
 
 #
+# Copies build output to the live log without the job's secrets. GitHub masks its own log. GitLab masks
+# only the values of masked variables, not a password inside the settings.xml of a File variable. When
+# the redaction cannot run, the text is withheld.
+#
+codiqo::scrub() {
+    if ! codiqo::on_gitlab; then
+        cat
+        return 0
+    fi
+    CODIQO_SETTINGS_XML="${CODIQO_IN_SETTINGS_XML:-}" python3 "$CODIQO_ACTION_PATH/scripts/redact-logs.py" --filter \
+        || codiqo::warn "these lines could not be redacted and are not shown."
+}
+
+#
+# Moves a freshly unpacked tool to its final directory. Each job unpacks into a directory of its own beside
+# it, so one killed halfway leaves no partial install to reuse, and jobs that share a tool cache never
+# remove or overwrite each other's: the first complete install stays, and a later one is discarded.
+#
+#   codiqo::install_unpacked <unpacked directory> <final directory> <path of its executable>
+#
+codiqo::install_unpacked() {
+    local unpacked="$1" final="$2" executable="$3"
+    if [ ! -x "$final/$executable" ]; then
+        rm -rf "$final"
+        mv "$unpacked" "$final" 2> /dev/null || true
+    fi
+    # mv puts it inside a final directory that another job created in between
+    rm -rf "$unpacked" "${final:?}/$(basename "$unpacked")"
+    # what killed jobs left; a day is longer than any unpacking takes
+    find "$(dirname "$final")" -mindepth 1 -maxdepth 1 -type d -name '.unpack.*' -mmin +1440 -exec rm -rf {} + 2> /dev/null || true
+    [ -x "$final/$executable" ]
+}
+
+#
 # Emit the tail of a log, used on failure. Kept separate so the three failure branches in
 # run_step read the same.
 #
@@ -153,7 +187,7 @@ codiqo::tail_log() {
     codiqo::log "=========================================================="
     codiqo::log "       last $lines lines of $(basename "$log")"
     codiqo::log "=========================================================="
-    tail -n "$lines" "$log"
+    tail -n "$lines" "$log" | codiqo::scrub
 }
 
 #
@@ -187,7 +221,7 @@ codiqo::emit_log_warnings() {
         return 0
     fi
     codiqo::group "$(basename "$log"): $found flagged line(s) (last $limit)"
-    grep -a -E "$pattern" "$log" | tail -n "$limit" || true
+    grep -a -E "$pattern" "$log" | tail -n "$limit" | codiqo::scrub || true
     codiqo::endgroup
 }
 
@@ -607,16 +641,15 @@ codiqo::_mem_summary() {
 }
 
 #
-# Largest process by resident set. Picks the maximum in a single awk pass rather than
-# `sort -k2 -n -r | head -1`: `head` closes the pipe after one line, and because the
-# Actions runner leaves SIGPIPE ignored, children inherit SIG_IGN and sort reports
-# "fflush failed: 'standard output': Broken pipe" into the step log instead of dying
-# silently on the signal.
+# Largest process by resident set, read from /proc because ps differs between images: BusyBox's
+# (Alpine) prints a large size with a unit, 142m, where procps prints kilobytes. Read through cat,
+# since a process that ends during the scan is a file awk cannot open, which some awks treat as fatal.
 #
 codiqo::_top_process() {
-    ps -eo comm=,rss= 2>/dev/null |
-        awk '$NF + 0 > max { max = $NF + 0; name = $1 }
-             END { if (name != "") printf "top: %s %.1fG", name, max / 1048576 }'
+    cat /proc/[0-9]*/status 2> /dev/null |
+        awk '$1 == "Name:" { current = $2 }
+             $1 == "VmRSS:" && $2 + 0 > max { max = $2 + 0; name = current }
+             END { if (name != "") printf "top: %s %.1fG", name, max / 1048576; else printf "top n/a" }'
 }
 
 codiqo::_load_average() {
@@ -672,9 +705,19 @@ codiqo::_opencode_sample() {
         return 0
     fi
     local pid rss ticks prev seen='' memory=0 spent=0
-    while read -r pid rss; do
-        # the process may have ended since ps listed it; the name in parentheses may hold spaces
+    while IFS= read -r pid; do
+        pid="${pid#/proc/}"
+        pid="${pid%/comm}"
+        # the name in parentheses may hold spaces
         ticks=$(awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$pid/stat" 2> /dev/null) || continue
+        rss=$(awk '$1 == "VmRSS:" { print $2 }' "/proc/$pid/status" 2> /dev/null) || continue
+        #
+        # Empty when the process ended since it was listed. Only digits may reach the arithmetic below: an
+        # error there drops the caller's whole commit loop, past its `|| rc=$?`, and the step then passes.
+        #
+        case "$ticks:$rss" in
+            :* | *: | *[!0-9:]*) continue ;;
+        esac
         prev=0
         case "${CODIQO_OPENCODE_TICKS_PREV:-}" in
             *" $pid:"*)
@@ -685,7 +728,7 @@ codiqo::_opencode_sample() {
         seen="$seen $pid:$ticks "
         memory=$((memory + rss))
         spent=$((spent + ticks - prev))
-    done < <(ps -eo pid=,rss=,comm= 2> /dev/null | awk '$3 == "opencode" { print $1, $2 }')
+    done < <(grep -lx opencode /proc/[0-9]*/comm 2> /dev/null || true)
     CODIQO_OPENCODE_TICKS_PREV="$seen"
     if [ -n "$seen" ]; then
         CODIQO_OPENCODE_TEXT=$(awk -v rss="$memory" -v spent="$spent" -v total="${CODIQO_CPU_TOTAL_DELTA:-0}" \

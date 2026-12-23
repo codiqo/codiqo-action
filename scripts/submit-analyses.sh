@@ -272,7 +272,7 @@ codiqo::halt_project() {
 #
 codiqo::abort_run() {
     local index="$1" total="$2" abort="$3"
-    codiqo::error "aborting the run: the project is halted until an administrator resumes it in Codiqo. Cause: $abort"
+    codiqo::error "aborting the run: the project is halted until an administrator resumes it in Codiqo. Cause: $(codiqo::scrub <<< "$abort")"
     codiqo::output "abort-reason" "$abort"
     codiqo::output "analysed-count" "$analysed"
     codiqo::output "failed-count" "$failed"
@@ -348,7 +348,7 @@ codiqo::report_commit_result() {
     if [ -z "$abort" ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] && [ "$attempt" -eq 1 ] &&
         codiqo::rate_limited "$log"; then
         codiqo::warn "commit $commit: a repository refused the build with HTTP 429 (Too Many Requests). Retrying this commit once after a ${rate_limit_pause}s pause."
-        grep -a -m 5 -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" || true
+        grep -a -m 5 -E "$CODIQO_RATE_LIMIT_PATTERN" "$log" | codiqo::scrub || true
         return 2
     fi
 
