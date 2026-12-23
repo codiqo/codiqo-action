@@ -69,6 +69,18 @@ jobs:
       - name: action.yml is valid YAML
         run: ruby -ryaml -e 'YAML.safe_load(File.read("action.yml")).fetch("inputs")'
 
+      # The plugin masks the caller's secrets in what it sends during the submit step, and the log redaction runs in
+      # a step of its own: a list only one of them gets leaves the other silently sending those values.
+      - name: both the plugin and the log redaction get redact-env-names
+        run: |
+          ruby -ryaml -e '
+            steps = YAML.safe_load(File.read("action.yml")).fetch("runs").fetch("steps")
+            ["Submit commit analyses", "Redact secrets from the logs"].each do |name|
+              step = steps.find { |s| s["name"] == name } or abort "no step named #{name}"
+              value = step.fetch("env")["CODIQO_REDACT_ENV_NAMES"]
+              abort "#{name}: CODIQO_REDACT_ENV_NAMES is #{value.inspect}" unless value.to_s.include?("inputs.redact-env-names")
+            end'
+
       - name: action.yml is internally consistent
         run: |
           set -euo pipefail

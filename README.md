@@ -426,7 +426,7 @@ Leave them empty unless you are deliberately recalibrating.
 | `upload-logs` | `true` | Upload logs as an artifact. |
 | `log-artifact-name` | `codiqo-analyze-logs` | Must be unique within a workflow run. |
 | `log-retention-days` | `7` | |
-| `redact-env-names` | `''` | Env var names whose values are scrubbed from logs before upload. |
+| `redact-env-names` | `''` | Env var names whose values are scrubbed from logs before upload, and from what the review sends to its model and to Codiqo. |
 | `log-commit-authors` | `false` | Include author names and emails in the log. |
 
 ## Outputs
@@ -545,7 +545,11 @@ for example `[stage] cpd finished in 3m10s (peak heap 5 GB/8 GB)`. Both come fro
 GitHub masks registered secrets in the **live** log only — artifact bytes are uploaded verbatim.
 List any sensitive environment variable in `redact-env-names` and the action scrubs its value, its
 base64 form, and its `user:value` Basic-auth form before upload. `api-key` and `settings-xml` are
-always scrubbed. Commit author identity is excluded by default; set `log-commit-authors: true` if
+always scrubbed. List every secret, whatever its name: the log
+scrubbing knows only the names given here. The plugin masks the same variables in the local review's
+requests to its model, in the review trace and in a halt's text, and starts the review's agents without
+them. In requests to the model it leaves a value that reads as an ordinary word (letters in one case,
+under 16 characters), since masking it would alter the code under review. Commit author identity is excluded by default; set `log-commit-authors: true` if
 you want it.
 
 Every password, passphrase, token, secret and HTTP header value inside `settings-xml` is scrubbed on
