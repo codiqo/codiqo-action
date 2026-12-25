@@ -62,8 +62,19 @@ if [ "$inject" = "yes" ]; then
         #
         # Both <repositories> and <pluginRepositories> are required, not one or the other: the
         # plugin resolves its own helper artifacts (the time-machine core extension and the
-        # Lombok agent) from the union of the project and plugin repository lists.
+        # Lombok agent) from the union of the project and plugin repository lists. The repositories of
+        # codiqo's own snapshot dependencies go under <pluginRepositories> alone, as the merge below puts them.
         #
+        dependency_repos=""
+        for entry in "${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[@]%%|*}"; do
+            dependency_repos+="
+        <pluginRepository>
+          <id>${entry%%=*}</id>
+          <url>${entry#*=}</url>
+          <releases><enabled>false</enabled></releases>
+          <snapshots><enabled>true</enabled><updatePolicy>always</updatePolicy></snapshots>
+        </pluginRepository>"
+        done
         cat > "$settings_file" << XML
 <settings>
   <profiles>
@@ -83,7 +94,7 @@ if [ "$inject" = "yes" ]; then
           <url>${repo_url}</url>
           <releases><enabled>false</enabled></releases>
           <snapshots><enabled>true</enabled><updatePolicy>always</updatePolicy></snapshots>
-        </pluginRepository>
+        </pluginRepository>${dependency_repos}
       </pluginRepositories>
     </profile>
   </profiles>
@@ -93,22 +104,29 @@ if [ "$inject" = "yes" ]; then
 </settings>
 XML
         chmod 600 "$settings_file"
-        codiqo::log "generated $settings_file with a snapshot repository for ${CODIQO_IN_VERSION:-the plugin}."
+        codiqo::log "generated $settings_file with the snapshot repositories for ${CODIQO_IN_VERSION:-the plugin}."
+    elif python3 "$CODIQO_ACTION_PATH/scripts/inject-plugin-repository.py" "$settings_file" "$repo_url" "${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[@]%%|*}"; then
+        :
     else
-        if python3 "$CODIQO_ACTION_PATH/scripts/inject-plugin-repository.py" "$settings_file" "$repo_url"; then
-            :
-        else
-            codiqo::warn "could not merge a snapshot repository into $settings_file. If '${CODIQO_IN_VERSION:-}' fails to resolve, add this to an active profile yourself:
+        codiqo::warn "could not merge the snapshot repositories into $settings_file. If '${CODIQO_IN_VERSION:-}' fails to resolve, add this to an active profile yourself:
   <repository><id>central-snapshots</id><url>${repo_url}</url><snapshots><enabled>true</enabled></snapshots></repository>
-  ... and the same under <pluginRepositories>."
-        fi
+  ... and the same under <pluginRepositories>, with one <pluginRepository> more for each of: ${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[*]%%|*}."
     fi
 fi
 
 #
-# A catch-all mirror silently swallows the snapshot repository, which then fails to resolve
+# A catch-all mirror silently swallows the snapshot repositories it does not exclude, which then fail to resolve
 # with a message that points at the wrong place. Warn rather than edit the caller's mirror.
 #
-if [ -f "$settings_file" ] && grep -qE '<mirrorOf>[[:space:]]*(\*|external:\*)[[:space:]]*</mirrorOf>' "$settings_file"; then
-    codiqo::warn "settings.xml declares a catch-all <mirrorOf>. Snapshot and plugin resolution will be routed through that mirror; if resolution fails, exclude the snapshot repository, e.g. <mirrorOf>external:*,!central-snapshots</mirrorOf>."
+if [ "$inject" = "yes" ] && [ -f "$settings_file" ]; then
+    excluded="$(printf ',!%s' central-snapshots "${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[@]%%=*}")"
+    while IFS= read -r mirror; do
+        swallowed=""
+        for id in central-snapshots "${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[@]%%=*}"; do
+            case ",$mirror," in *",!$id,"*) ;; *) swallowed="$swallowed $id" ;; esac
+        done
+        if [ -n "$swallowed" ]; then
+            codiqo::warn "settings.xml declares a catch-all <mirrorOf>, which takes over the snapshot repositories it does not exclude:$swallowed. If resolution fails, exclude them, e.g. <mirrorOf>external:*$excluded</mirrorOf>."
+        fi
+    done < <(tr -d ' \t\r\n' < "$settings_file" | grep -oE '<mirrorOf>[^<]*</mirrorOf>' | sed -E 's/<[^>]*>//g' | grep -E '(^|,)(external:)?\*(,|$)')
 fi

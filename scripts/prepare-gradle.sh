@@ -32,10 +32,26 @@ case "${CODIQO_IN_MANAGE_PLUGIN_REPOSITORY:-auto}" in
 esac
 
 managed_repo=""
+dependency_repos=""
 freshness=""
 if [ "$manage" = "yes" ]; then
     managed_repo="        maven { url = uri('${repo_url}') }"
     codiqo::log "adding ${repo_url} to the init script's plugin classpath repositories."
+
+    #
+    # Codiqo resolves its own snapshot dependencies through the root's buildscript repositories. They are added once the
+    # build script has been read, so the plugins the build applies are looked up as before, and limited to the group in
+    # the repository's list entry, so nothing of the project comes from them.
+    #
+    for entry in "${CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES[@]}"; do
+        url="${entry#*=}"
+        dependency_repos+="
+            maven {
+                url = uri('${url%%|*}')
+                mavenContent { snapshotsOnly() }
+                content { includeGroup('${entry##*|}') }
+            }"
+    done
 
     #
     # A snapshot is a changing module, and Gradle caches one for 24 hours — while a copy picked up
@@ -122,6 +138,10 @@ ${freshness}
 
 rootProject {
     apply plugin: io.codiqo.gradle.CodiqoGradlePlugin
+    afterEvaluate {
+        buildscript.repositories {${dependency_repos}
+        }
+    }
 }
 ${jacoco_block}
 ${toolchain_block}
