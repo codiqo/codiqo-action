@@ -355,6 +355,14 @@ jobs:
           test "$(xmllint --xpath "count(//server[id='mine'])" "$work/settings.xml")" = 1
           test "$(xmllint --xpath "count(//profile[id='mine'])" "$work/settings.xml")" = 1
           test "$(xmllint --xpath "count(//pluginRepository[id='central-snapshots'])" "$work/settings.xml")" = 1
+          # a dependency's snapshot repository joins the profile already there, once, for plugins alone
+          edge=lombok-edge=https://projectlombok.org/edge-releases
+          python3 scripts/inject-plugin-repository.py "$work/settings.xml" "$url" "$edge"
+          python3 scripts/inject-plugin-repository.py "$work/settings.xml" "$url" "$edge"
+          test "$(xmllint --xpath "count(//profile[id='codiqo-managed-repos'])" "$work/settings.xml")" = 1
+          test "$(xmllint --xpath "count(//pluginRepository)" "$work/settings.xml")" = 2
+          test "$(xmllint --xpath "count(//pluginRepository[id='lombok-edge'])" "$work/settings.xml")" = 1
+          test "$(xmllint --xpath "count(//repository[id='lombok-edge'])" "$work/settings.xml")" = 0
           # a malformed file must fail loudly rather than be silently rewritten
           printf '<settings><oops>\n' > "$work/bad.xml"
           if python3 scripts/inject-plugin-repository.py "$work/bad.xml" "$url"; then

@@ -81,7 +81,7 @@ inputs:
     required: false
     default: ''
   jdtls-version:
-    description: 'Eclipse JDT language server version (-Dcodiqo.jdtlsVersion). Leave empty to use the version the plugin ships with.'
+    description: 'Eclipse JDT language server version (-Dcodiqo.jdtlsVersion). Leave empty to use the version the plugin ships with. A version before 1.64.0 also searches the library jars for callers, which is slower and can fail on a Scala library.'
     required: false
     default: ''
   jdtls-use-snapshot:

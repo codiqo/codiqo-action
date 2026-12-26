@@ -293,7 +293,7 @@ every commit is excluded. There are no other review switches. It works with Mave
 | `maven-command` | `auto` | `auto` prefers `./mvnw`, else `mvn`. |
 | `maven-version` | `3.10.3` | Apache Maven installed from Maven Central (SHA-512 checked) and put first on PATH, so every run builds with the same Maven. The forked build inherits it unless `maven-home` is set. A project's `./mvnw` still wins under `maven-command: auto`. `''` uses the runner's Maven. Maven only. The install is cached between runs, and a download Maven Central rate-limits (HTTP 429) or fails with a server error is retried for about four minutes. |
 | `maven-home` | `''` | Maven home for the forked build. Maven only. |
-| `jdtls-version` | `''` | Language server version override. |
+| `jdtls-version` | `''` | Language server version override. A version before 1.64.0 also searches the library jars for callers, which is slower and can fail on a Scala library. |
 | `jdtls-use-snapshot` | `false` | Resolve the language server from Eclipse's snapshot channel; `jdtls-version` is then ignored. |
 | `cache` | `auto` | `actions/setup-java` cache; `auto` follows `build-tool`. Name it explicitly (`maven`, `gradle`) or set `''` to disable. A `maven` cache on a Gradle-only repository fails the job: `setup-java` errors when its `**/pom.xml` glob matches nothing. |
 
@@ -339,7 +339,7 @@ not fit — so lowering `per-commit-timeout` shortens the run instead of failing
 | `maven-opts` | `''` | `MAVEN_OPTS`. The forked build inherits it. Without a heap limit here or in the job's `MAVEN_OPTS` the action adds `-XX:MaxRAMPercentage=50`, half the runner's memory per JVM; an `-Xmx` in `.mvn/jvm.config` still wins. |
 | `fork-maven-opts` | `''` | `MAVEN_OPTS` for the forked per-commit build only. Empty inherits `maven-opts`; set it when the analysis needs more heap than the build. It replaces the inherited value whole, so repeat any `-D` the project's build relies on. Maven only. |
 | `maven-parallelism` | `''` | `-T` value, e.g. `1C`, which the templates set. Propagates into the forked build; each concurrently built module may fork its own test JVM, so lower it on exit 137. Maven only. |
-| `manage-plugin-repository` | `auto` | `auto` (snapshot versions only), `always`, `never`. |
+| `manage-plugin-repository` | `auto` | `auto` (snapshot versions only), `always`, `never`. Adds the plugin's snapshot repository and those of the snapshots Codiqo itself depends on, at present Lombok's edge builds. |
 | `plugin-repository-url` | Central snapshots | Where the plugin and its extension are resolved from. |
 | `time-machine-repositories` | `''` | Extra `id=url` lines for resolving the extension privately. |
 | `resolve-dependencies` | `false` | Run `dependency:go-offline` once up front to warm the local repository. Off by default: `go-offline` misses plugin-only dependencies and fails on some reactors. A failure is reported as a warning and the run continues. Maven only. |
@@ -566,7 +566,7 @@ CI/CD variable instead.
 | `api-key is empty` | The secret never reached the workflow: it is misnamed, an organization secret not granted to this repository, or the run is for a pull request from a fork, which receives no secrets. |
 | `repository has incomplete history` | Add `fetch-depth: 0` to `actions/checkout`. |
 | `0 commits require analysis`, unexpectedly | Widen `commit-window`, check `exclude-author-emails`, confirm full history. |
-| **Plugin or `codiqo-maven-time-machine` will not resolve** | The version is not in your repositories. Check `codiqo-version`; note that a catch-all `<mirrorOf>` swallows the snapshot repository — exclude it with `<mirrorOf>external:*,!central-snapshots</mirrorOf>`. |
+| **Plugin or `codiqo-maven-time-machine` will not resolve** | The version is not in your repositories. Check `codiqo-version`; note that a catch-all `<mirrorOf>` swallows the snapshot repository — exclude it with `<mirrorOf>external:*,!central-snapshots,!lombok-edge</mirrorOf>`. |
 | **Commit killed at the deadline** | Raise `per-commit-timeout`; `build-timeout-minutes` follows it automatically. Raising only the build timeout is clamped back, since it must stay inside the outer deadline. Exit 137 can also be a kernel OOM kill: lower `maven-parallelism` or use a larger runner. |
 | `local review skipped: ... changes no file the analysis reads` | Expected: the commit is excluded as having nothing to analyse, so no review is paid for. |
 | **Artifact name conflict** | Give each job a distinct `log-artifact-name`. |

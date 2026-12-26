@@ -15,6 +15,16 @@ CODIQO_LOGS_DIR="${CODIQO_LOGS_DIR:-${RUNNER_TEMP:-/tmp}/step-logs}"
 CODIQO_WORK_DIR="${CODIQO_WORK_DIR:-${RUNNER_TEMP:-/tmp}/codiqo}"
 
 #
+# Snapshot repositories of codiqo's own dependencies, added with the plugin's (manage-plugin-repository): while
+# codiqo is a snapshot it may depend on one, when the fix it needs is not in a release. Each entry is
+# <id>=<url>|<Maven group served from it>. An entry goes once codiqo is back on a release of that dependency.
+#
+# shellcheck disable=SC2034 # read by prepare-maven.sh and prepare-gradle.sh
+CODIQO_DEPENDENCY_SNAPSHOT_REPOSITORIES=(
+    "lombok-edge=https://projectlombok.org/edge-releases|org.projectlombok"
+)
+
+#
 # GitHub Actions turns workflow commands (::warning::, ::group::) in the log into annotations and
 # collapsible groups, and carries exports, outputs and PATH additions from one step to the next through
 # files it names in GITHUB_ENV, GITHUB_OUTPUT and GITHUB_PATH. GitLab CI has neither: its log folds
